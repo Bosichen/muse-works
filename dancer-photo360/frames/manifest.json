@@ -1,0 +1,14 @@
+{
+  "source": "../views.webp",
+  "layout": "3 columns × 2 rows",
+  "frameCount": 6,
+  "stepDegrees": 60,
+  "frames": [
+    "angle-01.webp",
+    "angle-02.webp",
+    "angle-03.webp",
+    "angle-04.webp",
+    "angle-05.webp",
+    "angle-06.webp"
+  ]
+}

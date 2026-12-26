@@ -1,0 +1,935 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#61c7fa">
+<title>云端猫旅馆 · Cloud Cat Hotel</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+body{margin:0;background:#61c7fa;overflow:hidden;user-select:none;-webkit-user-select:none;overscroll-behavior:none}
+main{position:fixed;inset:0;isolation:isolate}
+canvas{display:block;width:100%;height:100%;image-rendering:pixelated;touch-action:none;cursor:pointer}
+button{position:absolute;background:transparent;border:0;cursor:pointer;margin:0;padding:0;border-radius:8px;outline-offset:2px}
+button:focus-visible{outline:3px dashed white;box-shadow:0 0 0 3px #253450}
+#safe{position:absolute;inset:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);visibility:hidden;pointer-events:none}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media(prefers-reduced-motion:reduce){button{transition:none}}
+</style>
+</head>
+<body>
+<main aria-label="云端猫旅馆">
+  <div id="safe"></div>
+  <canvas id="game" width="568" height="320" aria-label="云端猫旅馆。点击画面或按空格键放下客房，叠满十二层。按 P 暂停，R 重来。"></canvas>
+  <button id="mainBtn" aria-label="开始营业"></button>
+  <button id="altBtn" hidden></button>
+  <button id="sound" aria-label="关闭音效"></button>
+  <button id="menu" aria-label="玩法说明"></button>
+  <output id="status" class="sr" aria-live="polite"></output>
+</main>
+<script>
+/* 云端猫旅馆 · Original art and code. One-tap stacking rules inspired by
+   OpenGame templates/games/stack-the-moon. All coordinates are art pixels. */
+'use strict';
+(()=>{
+const $=id=>document.getElementById(id);
+const canvas=$('game'), ctx=canvas.getContext('2d',{alpha:false});
+const lowMotion=!!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+const round=Math.round, min=Math.min, max=Math.max, abs=Math.abs, sin=Math.sin;
+const clamp=(x,a,b)=>max(a,min(x,b));
+const baseWidth=110, roomHeight=29, goal=12, maxWidth=122;
+const read=(k,d)=>{try{return localStorage.getItem(k)??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,String(v))}catch{}};
+const bestKey='cloudCatHotel.best.1', soundKey='cloudCatHotel.sfx';
+let best=clamp(Math.floor(+read(bestKey,0))||0,0,999999), sound=read(soundKey,'on')!=='off', audio;
+let landing=null;
+let mode='home', floors=[], moving, scraps=[], sparks=[], elapsed=0, sim=0, camera=0,
+    streak=0, perfectCount=0, lastHit=-10, titleTime=0, tick=0, fps=0, oldBest=best,
+    message='', messageTime=0, after='', grace=0, winShown=false;
+let W,H,M,floorY,topPad,sidePad,bottomPad,portrait,frame,px,background,draws=0;
+const height=()=>floors.length, top=()=>floors[floors.length-1]||{x:0,w:baseWidth};
+const ink='#243455', dark='#17294a', cream='#fff5cf', white='#fffef1', gold='#ffca49';
+function tone(hz,end,duration,level=.055,wave='sine'){
+  if(!sound||!audio||audio.state!=='running')return;
+  let a=audio.currentTime,o=audio.createOscillator(),g=audio.createGain();
+  o.type=wave;o.frequency.setValueAtTime(hz,a);o.frequency.exponentialRampToValueAtTime(end,a+duration);
+  g.gain.setValueAtTime(.0001,a);g.gain.exponentialRampToValueAtTime(level,a+.008);
+  g.gain.exponentialRampToValueAtTime(.0001,a+duration);
+  o.connect(g);g.connect(audio.destination);o.start(a);o.stop(a+duration+.01);
+}
+function awaken(){
+  try{if(sound){const AC=window.AudioContext||window.webkitAudioContext;
+    if(AC&&!audio)audio=new AC();if(audio?.state==='suspended')audio.resume().catch(()=>{});}}catch{}
+}
+function announce(s){$('status').textContent=s}
+function notice(s,t=1){message=s;messageTime=t}
+function change(next){
+  mode=next;grace=0;hover='';held='';layout();
+  if(next==='pause')announce('已暂停');
+  if(next==='home')announce('云端猫旅馆。开始营业');
+  if(next==='won')announce('已建好十二层！可以继续挑战。');
+  if(next==='over')announce('本次建成 '+height()+' 层。最高 '+best+' 层。');
+}
+function start(){
+  floors=[];scraps=[];sparks=[];landing=null;sim=0;camera=0;streak=perfectCount=messageTime=0;
+  lastHit=-10;oldBest=best;winShown=false;after='';spawn();change('play');
+  announce('点击或按空格放下客房，目标十二层');tone(360,680,.14)
+}
+function spawn(){
+  const t=top(), dir=height()%2?-1:1;
+  moving={x:0,w:t.w,dir};
+  moving.x=-dir*min(travel(),119);
+}
+// The entire stack lives on a fixed axis. Resizing only changes the viewport and travel bounds.
+function travel(){return min(W/2-moving.w/2-4,portrait?108:132)}
+function settle(prev,b,combo){
+  const delta=b.x-prev.x, l=max(prev.x-prev.w/2,b.x-b.w/2),r=min(prev.x+prev.w/2,b.x+b.w/2);
+  if(r<=l)return null;
+  const exact=abs(delta)<=min(6.2,prev.w*.45);
+  const chain=exact?combo+1:0, w=exact?min(maxWidth,prev.w+(chain>=3?9:0)):r-l;
+  // Keep even a rebuilt floor fully visible after rotating into portrait.
+  const x=clamp(exact?prev.x:(r+l)/2,(w-maxWidth)/2,(maxWidth-w)/2);
+  return {x,w,chain,exact};
+}
+function burst(x,y,n,p){
+  if(lowMotion)return;
+  for(let i=0;i<n;i++){
+    let a=2*Math.PI*i/n, v=32+Math.random()*65;
+    sparks.push({x,y,dx:Math.cos(a)*v,dy:sin(a)*v-38,life:.34+Math.random()*.46,c:p[i%p.length]});
+  }
+}
+function drop(){
+  if(mode!=='play'||sim-lastHit<.19)return;
+  const t=top(), b=moving, result=settle(t,b,streak);
+  const level=height()+1, y=-level*roomHeight;
+  lastHit=sim;
+  if(!result){
+    scraps.push({x:b.x,y:y-24,w:b.w,vx:0,vy:0,i:level});
+    after='over';mode='fall';layout();tone(255,62,.45,.08,'triangle');return;
+  }
+  const diff=b.x-t.x;
+  landing=lowMotion?null:{...b,level,at:sim};
+  streak=result.chain;
+  if(streak){
+    perfectCount++;
+    let gain=round(result.w-t.w);
+    notice(gain?'扩建 +'+gain:streak>=2?'连续精准 ×'+streak:'精准落位',.9);
+    tone(600+min(6,streak)*55,1250,.17);
+  }else{
+    let w=b.w-result.w;
+    scraps.push({x:b.x+Math.sign(diff)*result.w/2,y,w,vx:Math.sign(diff)*20,vy:0,i:level});
+    messageTime=0;tone(225,107,.135,.085,'triangle');
+  }
+  floors.push(result);
+  burst(result.x,y+28,streak?19:8,streak?[white,gold,'#ff924e']:[white,'#85dafa']);
+  if(level>best){best=level;save(bestKey,best)}
+  announce((streak?'精准！':'')+'已建成 '+level+' 层');
+  if(level===goal&&!winShown){
+    winShown=true;after='won';mode='fall';layout();
+    burst(0,y-10,50,[gold,'#fe827a','#72ffde',white]);tone(545,1420,.36)
+  }else spawn();
+}
+function pause(){if(mode==='play')change('pause');else if(mode==='pause')change('play')}
+function targetCamera(){return max(0,height()*roomHeight+max(H*.495,topPad+153)-floorY)}
+function step(dt){
+  tick++;elapsed+=dt;
+  if(mode==='home')titleTime+=dt;
+  if(mode!=='play'&&mode!=='fall')return;
+  sim+=dt;messageTime=max(0,messageTime-dt);
+  const wait=sim-lastHit;
+  if(landing&&sim-landing.at>=.105)landing=null;
+  if(mode==='play'&&wait>=.16){
+    let limit=travel(), speed= (62+min(79,height()*5.4))*(portrait ? .85 : 1);
+    moving.x+=speed*dt*moving.dir;
+    if(abs(moving.x)>limit){moving.x=clamp(moving.x,-limit,limit);moving.dir=moving.x>0?-1:1}
+  }
+  let target=targetCamera();
+  camera+= (target-camera)*(1-Math.exp(-11*dt));
+  for(const s of scraps){s.x+=s.vx*dt;s.vy+=465*dt;s.y+=s.vy*dt}
+  scraps=scraps.filter(s=>s.y+floorY+camera<H+50);
+  for(const p of sparks){p.x+=p.dx*dt;p.dy+=180*dt;p.y+=p.dy*dt;p.life-=dt}
+  sparks=sparks.filter(p=>p.life>0);
+  if(mode==='fall'&&wait>(after==='won' ? .65 : .73)){change(after);grace=elapsed+.18}
+}
+// An opaque, low-resolution pixel buffer keeps every sprite on the same grid.
+const colors=new Map(), little=new Uint8Array(new Uint32Array([1]).buffer)[0]===1;
+function color(c){
+  if(typeof c==='number')return c;
+  if(!colors.has(c)){
+    const n=parseInt(c.slice(1),16);
+    colors.set(c,(little?(0xff000000|(n&255)<<16|n&65280|n>>>16):((n<<8)|255))>>>0)
+  }
+  return colors.get(c)
+}
+function mix(a,b,k){
+  const n=parseInt(a.slice(1),16),m=parseInt(b.slice(1),16);
+  const channel=i=>round(((n>>>i)&255)*(1-k)+((m>>>i)&255)*k);
+  return '#'+(0x1000000+(channel(16)<<16)+(channel(8)<<8)+channel(0)).toString(16).slice(1)
+}
+function rect(x,y,w,h,c){
+  x=round(x);y=round(y);w=round(w);h=round(h);
+  const l=max(x,0),r=min(W,x+w),bot=min(y+h,H);
+  if(l>=r||bot<=0)return;
+  const v=color(c);draws++;
+  for(let i=max(0,y)*W;i<bot*W;i+=W)px.fill(v,i+l,i+r)
+}
+function dot(x,y,c){x=round(x);y=round(y);if(x>=0&&x<W&&y>=0&&y<H)px[y*W+x]=color(c)}
+function line(x1,y1,x2,y2,c,d=1){
+  const count=max(1,round(max(abs(x2-x1),abs(y2-y1))));
+  for(let i=0;i<=count;i++)rect(x1+(x2-x1)*i/count,y1+(y2-y1)*i/count,d,d,c)
+}
+function oval(x,y,a,b,c){
+  for(let i=-b;i<=b;i++){let r=round(a*Math.sqrt(1-(i/(b+.22))**2));rect(x-r,y+i,r*2+1,1,c)}
+}
+function box(x,y,w,h,c,r=2){
+  rect(x+r,y,w-2*r,h,c);rect(x,y+r,w,h-2*r,c);
+  if(r>=2)rect(x+1,y+1,w-2,h-2,c);
+
+}
+function random(seed){
+  return function(n=1){seed=(Math.imul(1664525,seed)+1013904223)>>>0;return seed/4294967296*n}
+}
+function sprite(x,y,rows,pal,s=1,flip=false){
+  for(let i=0;i<rows.length;i++)for(let j=0;j<rows[i].length;j++){
+    let c=pal[rows[i][j]];if(c)rect(x+(flip?rows[i].length-j-1:j)*s,y+i*s,s,s,c)
+  }
+}
+function shine(x,y,size,c=white){
+  rect(x-size,y,2*size+1,1,c);rect(x,y-size,1,2*size+1,c);
+  if(size>=3)rect(x-1,y-1,3,3,c)
+}
+// The coast is rendered once per resize. Passing birds, water glints and balloons are animated.
+const seaLine=()=>round(H*(portrait ? .58 : .535)), lawn=()=>floorY+52;
+function cloud(x,y,k,seed){
+  let rnd=random(seed),lobes=[];
+  const puffs=[[-58,-5,16],[-36,-12,24],[-20,-5,23],[0,-20,32],[24,-11,26],[43,-7,16],[58,-4,12]];
+  for(const [xx,yy,r] of puffs)lobes.push([round(xx*k),round((yy+rnd(11)-6)*k),max(2,round((r+rnd(6))*k))]);
+  for(let i=0;i<23;i++)lobes.push([round((rnd(154)-77)*k),round((rnd(7)-3)*k),max(2,round((3+rnd(9))*k))]);
+  const shade=k<.65?'#b9e8fc':'#9fd6fc';
+  for(let i=0;i<4;i++){
+    let c=[shade,'#d2f3fc',white,'#fffde8'][i];
+    for(const [u,v,r] of lobes){
+      let h=max(1,round(r*.78)), y0=y+v-(i===0?0:round(k*(i*3)));
+      if(i===3&&v> -12*k)continue;
+      oval(x+u,y0,r-(i===3?1:0),h,c)
+    }
+  }
+  for(let i=0;i<32;i++){
+    let u=x+(rnd(176)-88)*k,v=y+(rnd(20)-7)*k;
+    rect(u,v,round((3+rnd(18))*k)+1,1+round(rnd(2)*k),i%3?'#dcf8ff':white)
+  }
+}
+function ridge(y,amp,c,seed){
+  let rnd=random(seed),offset=0;
+  for(let x=0;x<W;x++){
+    offset=offset*.94+(rnd(1)-.5)*1.55;
+    const slope=sin((x+seed)*.037)*.44+sin((x+seed*3)*.087)*.19+sin(x*.016)*.38;
+    let h=round(y+amp*slope+offset);
+    rect(x,h,1,seaLine()+2-h,c);
+    if(rnd()<.3)rect(x,h+2,1,rnd(4),mix(c,'#d8fdff',.2))
+  }
+}
+function cottage(x,y,w,h,i){
+  const roof=['#ea7651','#497ea1','#de654d','#ff9d58','#49aeb3'][i%5];
+  rect(x,y,w,h,'#719cbf');rect(x+1,y,w-3,h,i%3?'#ffedc3':'#f8b886');
+  rect(x+w-4,y,3,h,'#b5b6bf');
+  for(let j=0;j<4;j++)rect(x-1+j,y-j,w+2-j*2,1,j===3?'#ffe1a5':roof);
+  rect(x+w-5,y-5,2,3,'#9c6870');
+  for(let j=2;j<h-1;j+=5)for(let a=2;a<w-4;a+=4){
+    rect(x+a,y+j,2,3,'#4e7496');dot(x+a,y+j+1,'#96cfd0')
+  }
+}
+function coast(){
+  let rnd=random(2026),sea=seaLine(),land=lawn(),skyEnd=round(H*.55);
+  for(let y=0;y<=sea;y++){
+    let f=clamp(y/skyEnd,0,1);
+    rect(0,y,W,1,mix('#459cec','#a2eff8',Math.floor(f*42)/42))
+  }
+  for(let i=0;i<22;i++){
+    let x=rnd(W),y=H*(.025+rnd(.34)),w=round(3+rnd(17));
+    rect(x,y,w,1,'#aff0fe');if(i%4===0)rect(x+4,y-2,w*.45,2,'#d0faff')
+  }
+  for(let x=-10;x<W+70;x+=72)cloud(x,sea-24-rnd(10),.62,x+1000);
+  if(!portrait){cloud(M-150,sea-32,.84,72);cloud(M+164,sea-26,.9,3)}
+  cloud(W*.018,sea-H*.133,portrait ? .9:1.32,25);cloud(W*.972,sea-H*.105,portrait?1.06:1.4,21);
+  if(!portrait){cloud(W*.206,H*.315,.5,16);cloud(W*.846,H*.286,.48,23)}
+  ridge(sea-20,21,'#8acadc',7);ridge(sea-10,16,'#69b7ce',51);
+  rect(0,sea,W,H-sea,'#44bfd8');rect(0,sea,W,2,'#c3faff');
+  for(let y=sea+2;y<land+10;y++)
+    rect(0,y,W,1,mix('#58bcdc','#69eddb',Math.floor((y-sea)/6)*6/(land-sea+10)));
+  for(let i=0;i<W*.91;i++){
+    let x=rnd(W),y=sea+3+rnd(land-sea);
+    rect(x,y,rnd(11)+1,1,['#acefe6','#60dce6','#38b1ce','#eefde9'][i%4])
+  }
+  // Terraced cliffs, a little lighthouse and fishing village.
+  for(let side=0;side<2;side++){
+    let reach=(side ? .235:.19)*W;
+    const pos=d=>side?W-1-round(d):round(d);
+    for(let d=0;d<reach;d++){
+      let x=pos(d),peak=sea+5-round((reach-d)*(portrait ? .42:.2)+5*sin(d*.105)+3*sin(d*.16)+rnd(2));
+      peak=min(sea+4,peak);
+      rect(x,peak,1,sea-peak+7,['#668eaa','#6389a1','#679d9d'][round(d/6)%3]);
+      rect(x,peak-2,1,5,'#53b896');rect(x,peak-2,1,2,'#a4da77');
+      if(d%7<4)rect(x,sea+7,1,1+round(rnd(2)),'#f2fff0')
+    }
+    for(let j=0;j<reach/11;j++){
+      let d=j*11,y=sea-round(10+(reach-d)*.105)-sin(d/10)*4;
+      cottage(pos(d),y,round(10+rnd(5)),10,round(rnd(5)))
+    }
+    for(let j=0;j<reach/2;j++){
+      let d=rnd(reach),x=pos(d),y=sea+8+round(d/reach*5);
+      rect(x,y,2+rnd(10),1,j%3?'#8af3e9':'#ffffff')
+    }
+  }
+  const lx=round(W*(portrait ? .14:.133)),ly=sea-13;
+  for(let i=0;i<25;i++){
+    let a=6-Math.floor(i/9);
+    rect(lx-a,ly-i,2*a+1,1,'#42799b');
+    rect(lx-a+1,ly-i,2*a-1,1,i>9&&i<16?'#f76646':white);
+    rect(lx+a-2,ly-i,2,1,i>9&&i<16?'#cc5864':'#a6cfdf')
+  }
+  rect(lx-1,ly-20,2,3,ink);rect(lx-7,ly-25,15,2,ink);rect(lx-4,ly-31,9,6,ink);
+  rect(lx-3,ly-30,7,5,'#ffbe46');rect(lx,ly-30,1,5,'#b85d40');
+  for(let j=0;j<5;j++)rect(lx-6+j,ly-32-j,13-2*j,1,j<2?'#c44042':'#ff7443');
+  rect(lx,ly-40,1,4,ink);rect(lx+1,ly-40,5,2,'#ff6452');
+  for(let side=0;side<2;side++)for(let j=0;j<5;j++){
+    let ww=round(12+rnd(9)),x=side?W-ww-j*16:j*16,y=land-25-rnd(12)+j*3;
+    cottage(x,y,ww,40,j+side)
+  }
+  background=px.slice();
+  // Store opaque runs of the foliage for cheap scrolling and transparent edges.
+  grove=cacheLayer(()=>garden(lawn()));
+  brand=cacheLayer(logo);
+  px.set(background)
+}
+let grove,brand;
+function cacheLayer(paint){
+  px.fill(0);paint();
+  const sprite=px.slice(),runs=[];
+  for(let y=0;y<H;y++){
+    let x=0;
+    while(x<W){
+      if(!sprite[y*W+x]){x++;continue}
+      let start=y*W+x;
+      while(x<W&&sprite[y*W+x])x++;
+      runs.push([start,sprite.subarray(start,y*W+x)])
+    }
+  }
+  return dy=>{
+    for(const [at,row] of runs){
+      let dest=at+dy*W;
+      if(dest>=px.length)break;
+      if(dest>=0)px.set(row,dest)
+    }
+  }
+}
+function bird(x,y,k,t,c){
+  let a=sin(t*4+x*.004)>.05?1:-.35;
+  for(const d of [-1,1]){
+    line(x,y,x+d*3*k,y-2*k*a,c,k);
+    line(x+d*3*k,y-2*k*a,x+d*5*k,y-k*a,c,k)
+  }
+}
+function balloon(x,y,k){
+  const rows=[
+    '.....ooooo.....','...oorrwrroo...','..orrrwwwrrro..','.orrwwwtwwwrro.',
+    '.orrwwtttwwrro.','orrwwtttttwwrro','orrwwtttttwwrro','oRRwwtttttwwrRo',
+    'oRRwwtttttwwRRo','.oRwwtttttwwRo.','.oRRwtttttwRRo.','..oRwwtttwwRo..',
+    '...oRwwtwwRo...','....oRwwwRo....','.....ooooo.....','.....o...o.....',
+    '.....o...o.....','....ooooooo....','.....oyyyo.....','.....obbro.....','......ooo......'
+  ];
+  sprite(x,y,rows,{o:'#566892',r:'#fe7961',R:'#d34952',w:'#fff7d4',t:'#ffb644',y:'#ffcc67',b:'#b97753'},k)
+}
+function boat(x,y,k){
+  rect(x,y-10*k,1,10*k,'#306489');
+  for(let i=0;i<8*k;i++){
+    rect(x+1,y-9*k+i,1+Math.floor(i*.75),1,white);
+    rect(x-1-Math.floor(i*.56),y-8*k+i,1+Math.floor(i*.56),1,'#ff9263')
+  }
+  rect(x-6*k,y,14*k,k,'#386087');rect(x-4*k,y+k,10*k,k,'#bf6343');
+  rect(x-8*k,y+2*k,k*15,1,white)
+}
+function landscape(t){
+  const offset=round(min(H*.58,camera*.28)),sea=seaLine()+offset;
+  if(offset===0)px.set(background);
+  else{
+    px.set(background.subarray(0,(H-offset)*W),offset*W);
+    for(let y=0;y<offset;y++)rect(0,y,W,1,mix('#395ecc','#459cec',1-(offset-y)/(H*.58)));
+    for(let j=0;j<28;j++){
+      const x=(11+j*107)%W,y=(j*137)%(round(H*.58))-round(H*.58)+offset;
+      if(y>0)shine(x,y,j%5?1:2,j%2?'#95dfff':white)
+    }
+    if(offset>H*.21){
+      cloud(-12,H*.255,.84,18);cloud(W-11,H*.35,.98,72)
+    }
+  }
+  const k=portrait?1:2;
+  balloon(round(W*(portrait ? .032:.176)+sin(t*.32)*4),round(H*(portrait ? .375:.342)+sin(t*.7)*3+offset*.48),k);
+  if(!portrait)balloon(round(W*.855),round(H*.17+sin(t*.61)*2+offset*.42),1);
+  for(let j=0;j<5;j++){
+    if(portrait&&(j===2||j===3))continue;
+    let left=j<3,x=(left?W*.09+j*15:W*.785+(j-3)*25)+sin(t*.22+j)*6;
+    bird(round(x),round(H*(portrait?(left ? .33:.371):(left ? .21:.36))+sin(t*.76+j)*4+(j%3)*6+offset*.72),j%3?1:2,t+j,'#386e9e')
+  }
+  if(sea<H){
+    boat(round(W*(portrait ? .862:.717)+sin(t*.14)*8),round(sea+21+sin(t*1.7)),portrait?1:2);
+    boat(round(W*(portrait ? .168:.285)+sin(t*.19)*6),round(sea+11),1);
+    for(let j=0;j<28;j++)if(sin(j*3+t*2.5)>.2)
+      shine((j*147+32)%W,sea+9+j*31%47,sin(j*3+t*2.5)>.91?2:1,white)
+  }
+}
+function flower(x,y,c,s=1){
+  rect(x,y+2,1,4,'#337c56');
+  rect(x-s,y-2*s,s*3,s*5,c);rect(x-2*s,y-s,5*s,3*s,c);rect(x,y,s,s,'#e38432')
+}
+function shrub(x,y,size,seed){
+  const r=random(seed+1209);
+  for(let i=0;i<22;i++){
+    let j=r(2)-1,h=1-j*j,a=round(size*(.15+r(.21))),u=x+j*size*.95,v=y-size*h*r(.86);
+    oval(u,v,a,a,'#256361');oval(u,v-2,a-1,a-1,i%3?'#278457':'#3e9f54');
+    oval(u-1,v-a*.48-1,max(1,a-2),max(1,round(a*.45)),'#71ba43');
+    rect(u-a/2,v-a-1,2+r(3),2,'#b5db49')
+  }
+  for(let j=0;j<6;j++){
+    let d=r(1.65)-.8;
+    flower(x+d*size,y-(1-d*d)*r(size*.76),['#ffd746','#ff9984',white][j%3])
+  }
+}
+function garden(y){
+  if(y>H+85)return;
+  let r=random(64);
+  for(let j=0;j<W;j+=23){
+    let tall=9+max(0,1-min(j,W-j)/(W*.16))*27;
+    shrub(j,y-3,tall,45+j)
+  }
+  rect(0,y-13,W,4,'#6e4744');rect(0,y-13,W,2,'#ffda92');
+  rect(0,y-6,W,3,'#965442');rect(0,y-6,W,1,'#ffce8c');
+  for(let j=4;j<W;j+=17){
+    rect(j,y-16,6,17,'#613d40');rect(j+1,y-17,4,17,'#dfa263');
+    rect(j+1,y-17,2,17,'#ffd584');rect(j+2,y-18,2,1,cream);dot(j+3,y-12,'#754143')
+  }
+  rect(0,y,W,H-y,'#1f5e56');
+  for(let j=0;j<W;j+=5){
+    let h=round(11+r(6));
+    rect(j,y,5,h+5,'#318853');rect(j,y,5,h,'#6cba43');rect(j,y,5,h-4,'#abd746');
+    rect(j,y-1-r(2),5,6,'#e3ea64');
+    rect(j+1,y+4,round(r(4)),2,'#91c338');rect(j+1,y+h-6,1,3,'#419947')
+  }
+  for(let i=0;i<2;i++){
+    for(let j=0;j<(portrait?2:4);j++)shrub((i?W:0)+(i?-1:1)*j*19,y+22+j*4,28-j*4,121*i+j);
+    for(let j=0;j<W*.07;j++){
+      let x=i?W-r(W*.28):r(W*.28);
+      flower(x,y+6+r(21),['#ff8e87','#fff5c3','#ffc037'][j%3],j%8===0?2:1)
+    }
+  }
+  for(let i=0;i<W*.52;i++){
+    let x=r(W),v=y+23+r(H-y-23);
+    rect(x,v,3,2,'#23745a');rect(x+3,v-1,2,2,'#317e56')
+  }
+}
+function pot(x,y){
+  rect(x-4,y-6,9,6,ink);rect(x-3,y-5,7,4,'#ce5940');rect(x-2,y-5,3,4,'#ff9c52');
+  rect(x-5,y-7,11,3,ink);rect(x-4,y-6,9,1,'#ffcc70');
+  for(let j=-1;j<=1;j++){
+    rect(x+j*3,y-11-2*(1-abs(j)),2,5,'#388048');
+    flower(x+j*3,y-11-2*(1-abs(j)),j?'#fe6549':'#fff6bd')
+  }
+}
+// The concierge blinks, breathes and flicks its striped tail.
+function cat(x,y,s,t,type=0){
+  const body=[
+    '..##...............##..',
+    '.#aa#.............#aa#.',
+    '.#aca##..#########aca#.',
+    '.#appaa##aaraaaraaapp#.',
+    '.#appaaaaararaaaraaap#.',
+    '.#apaaaaaaarwwraaaaaa#.',
+    '.#aaaaaawwwwwwwwaaaaa#.',
+    '#aaaaawwwwwwwwwwwwaaaa#',
+    '#aaawwwwwwwwwwwwwwwaaa#',
+    '#aawww##wwwwwwww##wwwa#',
+    '#wwwww##wwwwwwww##wwww#',
+    '#wwwww##wwwrwwww##wwww#',
+    '#wwppwwwwww#wwwwwwppww#',
+    '#wwppwwww##w##wwwwppww#',
+    '.#wwwwwwwwwwwwwwwwwww#.',
+    '..##ccccwwwwwwwcccc##..',
+    '...#rrrrrrrrrrrrrrr#...',
+    '...#aaarrroyorrrraa#...',
+    '..#aaaawwwoyoowwaaaa#..',
+    '..#raawwwwwwwwwwwaar#..',
+    '..#aawwwwwwwwwwwwwaa#..',
+    '..#a##wwwww#wwwww##a#..',
+    '..##ww#www###www#ww##..',
+    '...#################...'
+  ];
+  const a=['#ffae43','#b2c4cc','#ffdfbd','#f89461'][type%4],
+        b=['#e66b29','#6e809e','#b96b3e','#d6633b'][type%4];
+  x=round(x)-11*s;y=round(y)-24*s;
+  let blink=t%4.7>4.51,breath=s>1&&sin(t*3.5)>.3?1:0;
+  let pal={'#':ink,a,r:b,p:'#ff9786',w:'#fff8e0',c:'#ffda98',o:'#8f4939',y:'#ffdc51'};
+  for(let i=0;i<9;i++){
+    let u=x+(18+i)*s,v=y+(20-round(sin(i*.42)*1.65)-round(i*i*.075+sin(t*3)*i*.21))*s;
+    rect(u-s,v-s,s*5,s*5,ink)
+  }
+  for(let i=0;i<9;i++){
+    let u=x+(18+i)*s,v=y+(20-round(sin(i*.42)*1.65)-round(i*i*.075+sin(t*3)*i*.21))*s;
+    rect(u,v,3*s,3*s,i===8?'#fff1c3':i%3===0?b:a)
+  }
+  if(blink)for(let j=9;j<11;j++)body[j]=body[j].replaceAll('##','ww');
+  sprite(x,y-breath,body.slice(0,16),pal,s);
+  rect(x+5*s,y+15*s,13*s,2*s,'#f07257');
+  sprite(x,y+16*s,body.slice(16),pal,s);
+  rect(x+4*s,y+16*s,15*s,2*s,'#e74643');rect(x+5*s,y+16*s,11*s,s,'#ff7752');
+  rect(x+10*s,y+17*s,3*s,3*s,'#a85031');rect(x+10*s,y+17*s,3*s,2*s,gold);rect(x+11*s,y+17*s,s,s,white);
+  if(s>=2&&!blink){rect(x+6*s,y+9*s-breath,s,s,white);rect(x+16*s,y+9*s-breath,s,s,white)}
+  if(s>=2)for(let d of [-1,1]){
+    let u=x+(d<0?2:20)*s;
+    line(u,y+11*s-breath,u+d*3*s,y+10*s-breath,ink,2);
+    line(u,y+13*s-breath,u+d*3*s,y+14*s-breath,ink,2)
+  }
+}
+function pane(x,y,w,h,lit){
+  rect(x,y,w,h,ink);rect(x+1,y+1,w-2,h-2,'#99554c');
+  rect(x+2,y+2,w-4,h-4,lit?'#ffae41':'#3889ae');
+  rect(x+2,y+5,w-4,h-7,lit?'#ffe985':'#78d4e6');
+  line(x+3,y+9,x+7,y+5,white);line(x+4,y+11,x+9,y+6,'#d0f8f0');
+  rect(x+round(w/2)-1,y+1,2,h-2,'#72434a');rect(x+2,y+6,w-4,1,'#72434a');
+  rect(x-1,y+h-1,w+2,2,ink);rect(x,y+h-1,w,1,'#f59261')
+}
+function hotel(y,t,home){
+  let x=M-55,w=110;
+  rect(x,y,w,52,ink);rect(x+2,y+1,w-4,49,'#ffbc66');rect(x+5,y+2,w-10,45,'#ffe8a4');
+  for(let i=0;i<8;i++)rect(x+3,y+5*i+6,w-6,1,'#ffca7e');
+  for(let i of [4,33,74,103]){rect(x+i,y+7,3,42,'#af5a3b');rect(x+i+1,y+7,1,42,'#f88b47')}
+  for(let i of [-35,35])pane(M+i-10,y+21,20,18,false);
+  box(M-15,y+16,30,36,ink,3);box(M-13,y+18,26,33,'#9d4c41',2);rect(M-11,y+20,22,31,'#388088');
+  for(let j of [-10,1]){rect(M+j,y+21,9,15,'#b9edef');rect(M+j,y+39,9,9,'#2f646d');rect(M+j,y+20,9,2,'#4590a8')}
+  rect(M-1,y+20,2,31,ink);rect(M-4,y+36,2,2,gold);rect(M+2,y+36,2,2,gold);
+  for(let i of [-1,1]){
+    let u=M+i*49;
+    pot(u,y+51);pot(u-i*9,y+51);
+    rect(M+18*i-2,y+21,5,8,ink);rect(M+18*i-1,y+23,3,4,'#ffd444');rect(M+18*i,y+23,1,3,white)
+  }
+  rect(M-58,y+50,116,3,ink);rect(M-56,y+50,112,1,'#ffce87');
+  rect(M-17,y+52,34,3,ink);rect(M-16,y+52,32,1,cream);
+  // Striped canvas canopy and timber nameplate.
+  rect(x-3,y,116,13,ink);
+  for(let j=0;j<14;j++){
+    let u=x-1+j*8;
+    box(u,y+8,9,9,ink,2);box(u+1,y+9,7,6,j%2?'#ffc789':'#cb4541',2);
+    rect(u,y+2,8,9,j%2?'#fff5cf':'#ff7353');
+    rect(u,y+3,8,2,j%2?white:'#ff9762');
+  }
+  rect(x-3,y-1,116,3,ink);rect(x-1,y,112,1,'#ffe888');
+  box(M-21,y+4,43,16,ink,3);box(M-19,y+6,39,12,'#187882');rect(M-17,y+6,35,1,'#72d5b6');
+  latin('HOTEL',M,y+9,cream,1,2);
+  if(home){
+    for(let i=0;i<2;i++){
+      let u=M+(i?1:-1)*39;
+      pot(u,y-1);pot(u+(i?10:-10),y-1)
+    }
+    cat(M-2,y-1,H<345&&portrait?2:3,t);
+    const pole=M-49;
+    rect(pole,y-39,2,36,ink);rect(pole+1,y-38,1,34,'#e6894b');
+    box(pole-1,y-41,4,4,gold,1);
+    for(let j=0;j<21;j++){
+      let a=round(1.2*sin(j*.31+t*3)),h=round(14-j*.67);
+      rect(pole-j-1,y-38+a+round(j*.33),1,h,'#a64348');
+      if(h>2)rect(pole-j-1,y-37+a+round(j*.33),1,h-2,'#ff694d')
+    }
+    rect(pole-10,y-33,5,4,cream);rect(pole-9,y-34,3,1,cream)
+  }
+}
+const themes=[
+  ['#fb7658','#ffd196','#ba4844'],['#39b3aa','#aff3c7','#227983'],
+  ['#ffb240','#ffec97','#d16c32'],['#dd76a2','#ffd9bf','#954069'],
+  ['#7389dc','#c1e7ff','#514e9b']
+];
+function room(cx,y,width,index){
+  let w=max(1,round(width)),x=round(cx-w/2);y=round(y);
+  if(y>H||y<-roomHeight)return;
+  const [trim,plaster,edge]=themes[(index-1)%themes.length];
+  rect(x,y,w,29,ink);
+  if(w<=4)return;
+  rect(x+1,y+1,w-2,27,trim);
+  if(w<9)return;
+  rect(x+3,y+4,w-6,21,plaster);
+  rect(x+1,y+2,w-2,1,white);rect(x+2,y+5,w-4,2,edge);
+  rect(x+2,y+25,w-4,2,edge);
+  for(let i=0;i<4;i++)rect(x+3,y+9+i*4,w-6,1,trim);
+  const n=Math.floor((w-4)/23);
+  if(n>0){
+    const cell=(w-4)/n;
+    for(let j=0;j<n;j++){
+      const u=round(x+2+(j+.5)*cell);
+      pane(u-8,y+8,16,15,(index+j)%3===0);
+      if((index*2+j)%4===0){
+        rect(u-8,y+19,16,5,ink);rect(u-7,y+20,14,3,'#ae6849');
+        for(let l=-1;l<=1;l++)flower(u+l*4,y+17,l?'#ff7385':gold)
+      }else if((j+index)%3===1){
+        rect(u-5,y+14,2,6,ink);rect(u+3,y+14,2,6,ink);
+        box(u-5,y+15,10,7,ink);rect(u-4,y+17,8,4,cream);
+        dot(u-2,y+18,ink);dot(u+1,y+18,ink)
+      }
+    }
+  }else if(w>=16)pane(x+round(w/2)-5,y+8,10,15,true)
+}
+// Small bitmap labels are embedded so a cold start needs no font or network.
+const stamps={"云46":[44,43,"wP///38A/v///wfg////fwD+////B+D///9/AP7///8H4P///38A/P///wcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADg/////3///////////////////////////////////////////////////w8A/wMAAAD4H8ABAID/AT8AAPwP/AMA4H/AfwAA/gf8DwDwP4D/AID/AfgfAPgfAP8DwP8A4D8A/gf8/wfw/////8D/////D/z/////wf////8f+P////+D/////3/4/////wf//wPAf/AHAAD4AwAAAIAPAAAAAHAA"],"端46":[45,46,"AAQA+AMA+AEAfwCAP/Djjz/wD/78+Qf8wZ8//4B/+PPnH+APf/78A/zjz59//v//+fPP///////5/////z///////+f///////z/////n///////A8fv//9//PgDAACAH//////z4////3/+/P///8/f//////n7////P37/////x+//////+P38//8Pv9/////h//v//3/8f////4//7/////H//f//P/6f////x///////+P////8f/v/////7//////////////////////3/////v/+/////93/w/////gD+//+fAcD///8BAPj//z8AAP///wcA4P//fwAA/H3/Bw=="],"猫46":[45,46,"AADgD38ADAb84R/g44E//AP+fvCHf+D/H/7wD/z/xx/+Af//////x///////8P////8f/P/////D//7//3/83////8//9///////wB/+wf8f+MM/8P8Hf/gH/v/gD/+Azx/84R/g+Pv//x8A/////wfw/////wD+////H+D/////A/7///9/4P////8P/v8ff/7h///jzz/+/////+f///////7/////n///////4/f///9/fP7///8Px/////9B+P/jzz8Af3/8+Qfg748//wD+/f//H/+/////4//3//9/+H/+//8P/8/////h//j//z/8D////wf/4A8A/wAA/AHADw=="],"旅46":[45,46,"ADwADwAA8AfgDwAA/gH8AwDAP4A/AADwB/gHAAD+Af8AAMA/4P//9////v///v/f///f///////7/////3///////+////////3//x/4B/iD//H/AX/w//9/4A/8//8P/P////+A/////wPw/+//DwD+//3/OcD/v/+/D/j/8/f/A/9//vz/4O/Pn/8f/P358/+Bvz9//h/w9+fP/wH+/vz5H+Dfnz/+Afz588c/gD9//vgH8OfPH/4A//z5wz/gnz9//gf88ef//8E//vz/f/jH3///H3/8+///9/////////////f////+P/z9/5//AB8///EHwMHjHzwAMGB4AAEAAA=="],"馆46":[45,46,"4AEA4AMA/AEA/wDAPwDgHwD4BwD8AwD/AID/AOAP+P//H/yB////h///////+P////8f///////j/////3/8/////8///x8A/vn/////P3/+////98///////v35///j/z///3/8/+f//w//f/wD/sH/g3/AP/B/8P//B/wP/v//AP7B//8fwD/4//8D+Af//38A/+D//w/gH/wDAAD8g///f4B/8P//H/AP/v//A/7d//9/wP////8P+P////8B/////z/g//8D+Af8/38A/4D//w/gH/j//v//A//H//9/8H/4//8P/wf////BP+D//z/wA/z//wc8gP///4AB4A/gDw=="],"云34":[32,33,"8P//H/j//x/4//8f+P//H/j//x/w//8fAAAAAAAAAAAAAAAAAAAAAP///////////////////////////////wD/wACAf/ABgH/4AcA//APgP/gH4B/wD/AP8A/4//8f/P//H/7//z/+//9//P//f/z////8/w/++AAAfgAAABwAAAAM"],"端34":[34,34,"wAHwAcCHz+8DP36/H/z4/X7w5/f7gZ/f7+f////f////f//////9////9////5////8/Pv////v9///v9///P//////8////8////8f///8f////f/z////x////x////x////9//P////3////3////3////3//////+c///+cD//8fAPz/fwDw//8BwP//Aw=="],"猫34":[34,34,"EIIfP/Acfv7g//n5g//n5w/+////8f///4////8//v////z/////////9//4+cP/4+cP/o+fP3D///8D/P//H/j//3/g////wf///4f///8f//9+fv7////9////9////5////9/3P///yH///8H/L+fH/D//3/+////+f///8d///8f//3/f/zz///hww/gAw=="],"旅34":[34,34,"wAN8AIAf+AMAfuAHAPiDHwDAD///+f////f////f////f//////9////5////A98+P9/8P///8H///8B////B/7//z/4////4f///4////8fft/vP/h/v3/g//3+gP/3+wP+388P/H4/P/D7/f/B7/f/j7/f/z/+/v///f///////5/f/+8fPt4fH/BwPxwAAQ=="],"馆34":[33,35,"AACAAfAD4AfgB+APwA+AP4Af/P+P////P////3/+/////P////n////7////9/v///////////v/z//3/5//5wc//sMPfviH///gD///gR/+/wM//P8Hfvj/D/zw/z/44f//8P///+H////D////h///4A////8f////P/7z/3/+4///+MH//+GB///DAT/gAw=="],"开始营业16":[65,16,"AAAMBmAYgBn+fxgM+P8BM/z/MBzw/wNmwDDwmQHDAMyAYfA7x/+PmRnDwPaP/x83M4aB/T8DMGy2/x/bIfZv2Gz/PzYAYBjw+TAMfP/AP8DzYBhw/gEAAGbgMMANw/8DzMBgwBuG/weYwcHA9Q8DDP//gYHhH/4f/n8BA8Ew/D8AAA=="],"继续营业16":[66,16,"CBgQGMAwADNwa8H84f8HzMCsh/GH/x8wA7MeBgYwDMAM9jrs//j/MTP///H94//Hzez9xwOMARg2GzcHhhf2b9hszDwYH8Aw4PP5+/FtAP8Az+O9xfkPAAAwA7AG4D/8P8AM/Bh4PvD/ADP8//GcwQDD/y/8TzgM/w//PwAAYCD8PwAA"],"重新营业16":[65,16,"AA8YIGAYgBn8HzD4+P8BMzAD+Pvw/wNm+P/xNwDDAMzw/8NmwP+PmRkYwN+A/x83s/+H/z8DMGw2YwwIP/Zv2Gz+H/42YBjw+Zw5/G3AP8Dz+H9AyQAAAGbw//Cfwf8DzOD/YT2D/weYARhAYgYDDP///w/HDP4f/v//HwQY/D8AAA=="],"再来一次16":[66,16,"AAAAAwAAAAz4/wEMAAAAMOD/x/8PAADnAGAA/j8AALz//D8wcwAAwP7z/8DMAAAA3MwYAzYDAAAwG/8P/z/+/8Bs/D/8//j/QzgwxgA/AAAA4+D/B/4BAACOx/8/3A4AABwfDDA4cwAAMMwwwHCMAwDAPM/gwzAMAAB4OAMHwAAAAECA"],"返回首页16":[66,16,"ACAAAMBwAAAY//H/A8PA/+/8wf+P/x//PzMAAzD+f4ABwD8MwAAG4P8B/zE/w/+B/+cMw/wM/w8GmPMMMzMMOBhjzB7MzPD/YIyxczA/w/+DMcbmw/wM/w/GGP8dAzD8P5hjPCMMwDDgAHf4APD/w/8Dn3f/x/8P/w8fuPAfAzAMMBzA"],"知道了16":[48,16,"DAAAMQAADH4MM/j//n/c//j//mfY/wBwP2cADgA4OmeAfwAeOGecYQAO/2e8fwAG/mewYQAGOGewfwAGOGewYQAGfGewYQAGzH+4fwAGzn/8AAAGBmfs/8AHAgAE/8AD"],"继续挑战16":[67,16,"CBgQGDAkwGDg1oL5g+EBBg+zHsYfTG8w2Jj1MDDwf4PPYq/D/s//H3y+/z++f5h/YPx5//EAw/AA44GbA8MLjg/+bMw8GB/4/vDn8/fj2+C9jzGO9xbnP+xtjHGANQD/YW1ijMGPgecDYxNj7v8/njOYmfn7C/8TDuOOx/8OAAAwEBc8BmA="],"经营手册22":[95,22,"CAAAwMAAAAAHAAAAHAAAcGAAAP8D8OcPzv+B//8H/v8D+POH4//A//8D/g8A/PnDATgAHh4AgAEA7sxxAh4ABgYAwAAAd+aYwwfw/38AYACAO3P+8QP4/z/w/z/AnTl//gcMABz4/x/gzpz/zwf2/w74/w/8/z/PgQP7fwMABgD+/58jgAAcOAAAAwD//+//fwD+H8D//wPmzPn7PwD/D+D//wFz5/zAAwAAAPD//4C5cwbgAPD/DwAwAODcOUBwAPj/BwAYAHDuHD44AByAAwAMADg3zh8cAA7AAQAHAI4f5/f/Af//APgDAPfvM/j/gP9/APgBgHHjAfh/wAE4ABwAgAAQAA=="],"休息一下22":[96,22,"AAAAADwAAAAAAAAA4GAAABwAAAAAAAAA4GAA4P8HAAAA8P//8GAA4P8HAAAA8P//cGAA4AAHAAAA8P//eGAA4P8HAAAAAHAAuP8f4P8HAAAAAHAAvP8f4AAHAAAAAHAAvv8f4P8HAAAAAPABP/gB4P8H+P9/APAHPvgB4AAH+P9/APAPOvwD4AAH+P9/AHA/OPwD4P8HAAAAAHB8OG4H4P8HAAAAAHA4OG8OABwAAAAAAHAQuGce+DkOAAAAAHAA+GMc+HEcAAAAAHAA+GEc+DE/AAAAAHAAuGEI3IE7AAAAAHAAOGAAnP87AAAAAHAAOGAAiP8BAAAAAHAAMGAAAAAAAAAAAHAA"],"今日打烊22":[95,22,"AAYAAAAAYAAAgEAQgAcA+P8DcAAAYDAc4AMA/v8BOP8PMDgO+AcA//8AnP8HGJwDvgeAA3DA//8DLMyBjwfAATjgHziA9v/jgw/gABzwDxxg3//9jh9wAA7AAQ6wDw8fjw84AAfgAAfYAwcHDwP8/wNwgAPsgYMABwD+/wH4wAE2/I//PwD//4B/4AAY/sf/P4ADcMA/cAAMcOD/H8ABOOAHOAAOOACAB+AAHIADHIDn/wHgAXAADsABDsD3/wDwADgAB+AAB2CHBwA8APz/A3CAAziDAwAPAP7/ATjAAZ7AAcADAP//gA/+AAfgAOABgANwgAc/gAFwAGAAgAEYQAAPAAA4AA=="],"满房啦22":[70,22,"AMYBAAwAAAwHgXEAAAcAAMPh///A///Az2Dw/z/w/z/wMxgYxgEcAA78zj+AcQAHgAPz/w/+/8D//8D8A4z/P/D/PzAz4g/MABw4AMzM+QczAAcOADNzxvz/wAEDwMyfAf8/cP9/MPtmwO8O3P8fzJ8ZNrsDhwMA/2OG7+/A4QDAz9hx+z9w+B/wM3bc9w8c/wcMjI3z3QPDwQEDY+Ms4+B4cADAwBwDODgPHAC4/8aAD+7hBwDvPzDAgTH4AMABAA=="],"点击画面或按空格放下客房11":[142,11,"IAACAAAAQEMMMEAMzAAAIAAC+MCB//wf+NCf/5APM/yf//gPAv4DADDwf38mIGzzfzCgIwbDAAjgi/8Ag71pz3+YDwzoj//8Aweq4j3eQwyOwx3+Aw/eYAbB/J++6I/08J/BuI//wAc+GME/IKAq2mMdb8MffucZMON//gOAyeiL/njHfYDA/XgGDPiPDV5jMgKiPdhHHiBQMt4BA4whv7f4j//4z/+ZDwyQzf7BAGNoPC0AAzAGAzI24j/k8ycwwB/LAQ=="],"对齐下层，超出的部分会掉落11":[154,12,"gAEBAPAfAGAfEGAGBsAGMDAGZDzmf/7PYADAW0yGGfyPMeDA+P7PGO6AAYMBAGYxGf+zFcbgDmNAB//wAQb8BwCYx2TkxHYMxnH+x3+P4R94MAAA+AH/kRHv+T9/sR/8/Obz4MN/AMB54MBb/kd3AMB/zuMaxoAZAwAAPzEZbQEUyPCf+8G7axgDBvyPAZzEZCTF1zADP4yBf5thDBiQCQZwHpPREFnDDM7wP5oNhzFgYH8Q4AP8x2N8xzH8xxhsFgzDgIH9YYD9AxjBkQVz8J9jkB8AAAAAAIAAAAAAAAAAAAAAAAAA"],"连续三次精准可加宽客房11":[130,11,"YkAMAAAD/iMLAEAAMAACIPgP+fiPDTzCbPwf8fiP//hPC87AH/bnPv4HEP+jLTpiMCzoHwBgiTNwBkD4i//oj//38yAAgD3/xz8+QS/Y4A1mGIO58AcxuA9mmAS98Ac+GMF//oAP7OAylGES9sIY/uc/MdwPAJjH/9iPT9gLbfiPDYbAHAAwH+djCQZhPXTBGPL/39n4j86QzfwBx/bwGWNovH8w5j8YQjIQABzb4jz8sRw="],"建满十二层，再挑战更高纪录11":[155,12,"/yMaIAAA/gMAAGAejPB/IMAAAGAe/wMB/jAYAPAf+2EUMPg/9vEP/5EECPiPwQAADPwPr/gPfxgIYIxH/0AAAPwHAPzHfpjPbPjDQ/jjP+fxfwBgAABgMubBPP7DHw8DGGfAP/8BAP8BAP9xH98xGQBgn//7D/+BAAAYAACYzP3Ijv/4j5+QzRn4DwQAwP8Y4P98T3Z4QF/egD/+438g4D8ywQAGYxuyxQPaAmb88QZNA4H/2x8EMBjb8z/+0Jc/893+aQwIAMD+MIBxfI7cuJ/inA+OAAAAAAAAAIAAAAAAAAAAAAAAAAA="],"最高11":[23,11,"/AECxvg/f/CHP/jjP/zxHwD4j//8R1++o63/0Zf8KQ4="],"层11":[11,11,"/jOYwfxnAP8ZwP8y2d/+AA=="],"已建11":[22,11,"APjfP5gHCP4PwnjD8N8/nDEI/w3AGQPz3+G84Z/9Aw=="],"精准11":[23,11,"/iOLR5iN+/jfGTjzf/xzH8y4DGX+x37nYwmymT/JQAA="],"目标11":[22,11,"ACDAf8g3GAb85wOD8f9gHPEf/w3mVIOh9X+oPRhiAA=="],"新纪录11":[35,11,"jMMAAPgP9vGPFRgIYLzAQ/jzfw8DGOZhn///jZ+QzWvegD9/A2b8cZs/8x3bnA+OAA=="],"精准落位11":[47,11,"/iMLyMCMR5iN/2OG+/gfOtDPGTjDf0z2f/yDHydzH8w4D5O5DGXgHVn+x374hyznYwk0QxqymT+b4T/JQID8EAA="],"连续精准11":[47,11,"YkAM/iML/yGfR5gNLTiD+/gfFvTPGThzPw/yf/wzBnNxH8zwnz+4DGWI4X7+x36GwBznY4n/Oxuymf/+wRjJQAA="],"扩建11":[23,11,"hPA/wmDe//HfBoxHA/7zAWf8gP9swBk04D8L8IYH7B8="],"点击或按空格放置11":[95,11,"IAACQEMMMEAMzOA/8IED8KE//yEfZvAaCPjP//2ZgLDN//kPBkAAGOxNe/7DfPzHP3DgPcTgONzhP/4jmP+THv4zGPfxH/7wDwhYx9vwh995Bn8AwGS84z5A4H48gz9eYzLYRx4gUDLewR9v8Z//Mx8YIJv9Y8y0AAzI2Ij/kM+f/B8="],"点击放置11":[47,11,"IAACzOA/8IEDZvAaCPjP//kPBkDAfPzHP3DgP/4jmP/zH/7wDwh4Bn8AwGQ8gz9eYzLewR9v8Z/9Y8y0AMyf/B8="],"点击画面放置客房11":[94,11,"IAACAAAAzOA/IAAC+MCB//wfM3iN//gPAv4DADDwf/6jIwbDAAjgi/+Yj//oj//8Aweq4j3+4z/eYAbB/J++6I//8Ac+GME/IKAq2uMZ/OF//gOAyeiL/ngGf/iPDV5jMgKiPd7BH4whv7f4j//4z/4xBmNoPC0AAzAG8yf/xx/LAQ=="],"已建成11":[34,11,"APgf8PyDecAHCP7z/yCMxwjD8B+j/cMZvDcI/7HOAJzBOgPzH28fzhvG75/9Gxk="],"最高纪录11":[47,11,"/AECDAAAxvg/9vEPf/CHgQCGP/jDQ/jjP/zxMIDxHwBgn//7j//4Cdn8R1/egD++oy1gxp//0Zc/8538Kc754Ag="],"对齐时点击或按空格键11":[118,11,"gAEBgAEBEAAaYoABYrDNY/7HY8AHDsCH/vyHfPzHGO7QPxDwn//7MwFhm/nzDx80BgZAABjsTXv+w3OP4R+/4R848B5icBzu8N9vPk9vCOb/pIf/DMZ9TOMaxtAe/gEB63gb/vC7/7mGMbQGAEzGO+4DBO7HNpthDI/xGpPBPvIAgZKx/3AYQ2C8xX/+z3xggGz8EwzDAI5pARiQsRH/IR/vAw=="],"对齐时点击放置11":[82,11,"gAEBgAEBEGAG/z3mfzwGfOCAGbzGGO7QPxDwn//zH//wQWNgAATMx3+P4R+/4R848B///ebz9IZg/s9/+OMaxtAe/gEBz+CPaxhDawDAZDyDP5thDI/xGpPxDv4MhzEExlv8Z/8YEwzDAI5pAZg/+T8="],"点击画面放置客房12":[101,12,"MAAGAID/YQz+BwyAAX74h//5f4zA2vgf/8OP/wEAYOD/+R8fY2AYAAP4wf94HzCgf/zvH2DA/3gfc+N/PIMxBOL/+R9L42/4Bz0whkD4H/9jb+wH/8AP/vcPMuN/LI3l4B+fzwz+YWb8j72xHPzD/5h/bcyMgbE0loN/MAwbb43/8T/+Z98xDIaxoyzhP/7H/+yR/8c/Ngc="],"点击或按空格放置12":[102,12,"MAAGgAVhAAPMgDH4H/zwD2BDGMAA82EE1gY//uf/+T//w37+n//BABjwP79MkvwP7wMG/gEG/A0x8Dysw9z4n0D8P1tD/zyO9/A3/CMQ/sd2+B8G4O/sB//4B5nxHW+Df/wfy8E//mFmQIv5AANvxnLwz9qYGf9GPMAAm7Ec/LM1/sf/mR//w372HcNkCf8BM3YEALCZPfL/"]};
+const letters={
+  A:'0e11111f111111',B:'1e11111e11111e',C:'0f10101010100f',D:'1e11111111111e',
+  E:'1f10101e10101f',F:'1f10101e101010',G:'0f10101711110f',H:'1111111f111111',
+  I:'0e04040404040e',J:'0101010111110e',K:'11121418141211',L:'1010101010101f',
+  M:'111b1515111111',N:'11191513111111',O:'0e11111111110e',P:'1e11111e101010',
+  Q:'0e11111115120d',R:'1e11111e141211',S:'0f10100e01011e',T:'1f040404040404',
+  U:'1111111111110e',V:'11111111110a04',W:'1111111515150a',X:'11110a040a1111',
+  Y:'11110a04040404',Z:'1f01020408101f','?':'0e110102040004','+':'0004041f040400',
+  0:'0e11131519110e',1:'040c040404040e',2:'0e11010204081f',3:'1e01010e01011e',
+  4:'02060a121f0202',5:'1f10101e01011e',6:'0e10101e11110e',7:'1f010204080808',
+  8:'0e11110e11110e',9:'0e11110f01010e','/':'01010204081010','·':'00000004000000',
+  '×':'00110a040a1100','-':'0000001f000000','!':'04040404040004'
+};
+function latin(word,x,y,c,s=1,gap=1){
+  word=String(word);x=round(x-(word.length*(5*s+gap)-gap)/2);
+  for(let ch of word){
+    if(letters[ch])for(let i=0;i<7;i++){
+      let b=parseInt(letters[ch].slice(2*i,2*i+2),16);
+      for(let j=0;j<5;j++)if((b>>(4-j))&1)rect(x+j*s,y+i*s,s,s,c)
+    }
+    x+=5*s+gap
+  }
+}
+const stampCache={};
+function print(word,cx,cy,c=ink,size=11,outline=0,border=ink){
+  const key=word+size;
+  const [w,h,encoded]=stamps[key];
+  if(!stampCache[key]){
+    const bits=atob(encoded),runs=[];
+    for(let i=0;i<h;i++){
+      let from=-1;
+      for(let j=0;j<=w;j++){
+        let n=i*w+j,filled=j<w&&(bits.charCodeAt(n>>3)&1<<(n&7));
+        if(filled&&from<0)from=j;
+        if(!filled&&from>=0){runs.push([from,i,j-from]);from=-1}
+      }
+    }
+    stampCache[key]=runs
+  }
+  let x=round(cx-w/2),y=round(cy-h/2);
+  if(outline)for(let [a,b,l] of stampCache[key])rect(x+a-outline,y+b-outline,l+2*outline,1+2*outline,border);
+  for(let [a,b,l] of stampCache[key])rect(x+a,y+b,l,1,typeof c==='function'?c(b/h):c)
+}
+function panel(x,y,w,h,fill=cream,shadow='#cca477',border=ink){
+  x=round(x);y=round(y);
+  box(x,y+2,w,h,border,3);box(x,y,w,h,border,3);
+  box(x+2,y+2,w-4,h-4,shadow,2);box(x+2,y+2,w-4,h-7,fill,2);
+  rect(x+5,y+2,w-10,1,white);rect(x+3,y+3,3,1,white)
+}
+let controls=[],hover='',held='';
+function layout(){
+  controls=[];
+  const control=(id,label,x,y,w,h,kind)=>{
+    controls.push({id,label,x:round(x),y:round(y),w,h,kind})
+  };
+  const u=sidePad+10,v=topPad+10;
+  control('sound',sound?'关闭音效':'开启音效',W-u-58,v,26,25,'sound');
+  control('menu',mode==='home'?'玩法说明':mode==='play'?'暂停':mode==='pause'?'继续营业':'返回首页',W-u-26,v,26,25,'menu');
+  if(mode==='home'){
+    control('mainBtn','开始营业',M-68,H-bottomPad-76,136,36,'start')
+  }else if(mode==='help'){
+    control('mainBtn','知道了',M-56,H/2+52,112,31,'yes')
+  }else if(['pause','won','over'].includes(mode)){
+    control('mainBtn',mode==='won'?'继续挑战':mode==='over'?'再来一次':'继续营业',M-64,H/2+10,128,32,'yes');
+    control('altBtn',mode==='pause'?'重新营业':'返回首页',M-64,H/2+51,128,32,'alt')
+  }
+  for(const id of ['mainBtn','altBtn','menu','sound']){
+    const button=$(id),b=controls.find(c=>c.id===id);
+    button.hidden=!b;
+    if(!b)continue;
+    button.setAttribute('aria-label',b.label);
+    button.style.cssText='left:'+b.x/W*100+'%;top:'+b.y/H*100+'%;width:'+b.w/W*100+'%;height:'+(b.h+2)/H*100+'%';
+  }
+  $('sound').setAttribute('aria-pressed',String(sound))
+}
+function button(b){
+  let {x,y,w,h,id,kind,label}=b;
+  const down=held===id, hot=hover===id;
+  y+=down?2:hot&&!lowMotion?-1:0;
+  const cy=round(y+h/2)-1,u=round(x+w/2);
+  if(kind==='sound'||kind==='menu'){
+    panel(x,y,w,h,hot?white:cream);
+    if(kind==='sound'){
+      rect(u-7,cy-2,4,6,ink);
+      for(let j=0;j<5;j++)rect(u-5+j,cy-2-j,1,6+j*2,ink);
+      if(sound){
+        rect(u+2,cy-2,2,6,ink);rect(u+5,cy-3,2,8,ink);
+        rect(u+4,cy-5,2,2,ink);rect(u+4,cy+5,2,2,ink)
+      }else{
+        line(u+1,cy-2,u+6,cy+3,'#c24139',2);line(u+1,cy+3,u+6,cy-2,'#c24139',2)
+      }
+    }else if(mode==='play'||mode==='fall'){
+      rect(u-5,cy-5,4,12,ink);rect(u+2,cy-5,4,12,ink)
+    }else if(mode==='pause'){
+      triangle(u,cy,ink,6)
+    }else if(mode==='home')latin('?',u,cy-6,ink,2);
+    else{line(u-5,cy-4,u+4,cy+5,ink,2);line(u-5,cy+5,u+4,cy-4,ink,2)}
+    return
+  }
+  const alt=kind==='alt';
+  panel(x,y,w,h,alt?white:hot?'#ffe66a':'#ffcf47',alt?'#ffce90':'#e57b29');
+  if(!alt){
+    rect(x+4,y+4,w-8,4,'#ffdf65');rect(x+5,y+3,w-10,1,'#fff7a4');
+    rect(x+3,y+h-7,w-6,2,'#ffae38');
+    shine(x+w-10,y+9,2,white);
+    triangle(u-(label.length*8+10),cy,ink,6)
+  }
+  print(label,u+(alt?0:9),cy,ink,16)
+}
+function triangle(x,y,c,n){for(let i=-n;i<=n;i++)rect(x-n+2,y+i,round((n-abs(i))*1.38)+2,1,c)}
+function trophy(x,y){
+  sprite(x,y,['..#########..','###yywwyyy###','#y#yywyyyy#y#','#y#yywyyyy#y#','#y#yyyyaaa#y#','.##yyyyyaa##.','..##yyyaa##..','....#aaa#....','.....#y#.....','.....#a#.....','...#######...','...#yyyyy#...','...#######...'],{'#':ink,y:gold,w:white,a:'#f28124'})
+}
+function highscore(){
+  let x=sidePad+10,y=topPad+10,n=''+best;
+  const compact=W<265 && mode!=='home' && mode!=='help';
+  const w=(compact?38:65)+n.length*6;
+  panel(x,y,w,25);trophy(x+6,y+5);
+  if(!compact)print('最高',x+34,y+12);
+  latin(n,x+w-16-n.length*3,y+8,ink);
+  print('层',x+w-9,y+12)
+}
+function logo(){
+  const size=W<306?34:46, dist=size===34?38:53, y=round(H*(portrait ? .226:.208));
+  const offset=[1,-2,-4,-2,1],chars=[...'云端猫旅馆'];
+  for(let pass=0;pass<5;pass++){
+    for(let j=0;j<5;j++){
+      let u=M+(j-2)*dist,v=y+offset[j],ch=chars[j];
+      if(pass===0)print(ch,u,v+3,white,size,6,white);
+      if(pass===1)print(ch,u,v+4,ink,size,4,ink);
+      if(pass===2)print(ch,u,v,ink,size,4,ink);
+      if(pass===3)print(ch,u,v+2,'#ba5837',size,1,'#ba5837');
+      if(pass===4){
+        let hi=j===2?'#ffe761':'#fffdf0',lo=j===2?'#ff9531':'#ffe797';
+        print(ch,u,v,f=>f<.53?hi:lo,size,1,lo)
+      }
+    }
+  }
+  const sy=y+round(size*.5)+16;
+  latin('CLOUD CAT HOTEL',M,sy+1,'#cfedff',1,3);
+  latin('CLOUD CAT HOTEL',M,sy,ink,1,3);
+  for(let d of [-1,1]){
+    let x=M+d*69;
+    rect(x-5,sy+3,11,1,ink);shine(x+d*10,sy+3,2,ink);
+    if(W>dist*5+32){
+      shine(M+d*(dist*2.5+12),y-4,5,white);shine(M+d*(dist*2.5+12),y-4,3,gold);
+      shine(M+d*(dist*2.5+2),y+12,2,white)
+    }
+    shine(M+d*(dist*1.46),y-size*.64,3,white)
+  }
+}
+function dialog(){
+  let help=mode==='help',won=mode==='won',paused=mode==='pause';
+  let cy=round(H/2);
+  for(let i=0;i<px.length;i++){
+    const c=px[i];px[i]=little?(0xff000000+((c&0xfefefe)>>>1)+0x201009):(((c&0xfefefe00)>>>1)+0x091020ff)
+  }
+  panel(M-99,cy-90,198,184,'#fff2c9','#dba15c');
+  for(let d of [-1,1])shine(M+d*71,cy-60,4,'#f28d28');
+  print(help?'经营手册':won?'满房啦':paused?'休息一下':'今日打烊',M,cy-61,ink,22);
+  for(let i=-82;i<80;i+=5)rect(M+i,cy-41,3,1,'#d88f51');
+  if(help){
+    ['点击画面或按空格放下客房','对齐下层，超出的部分会掉落','连续三次精准可加宽客房','建满十二层，再挑战更高纪录'].forEach((s,i)=>print(s,M,cy-24+i*20))
+  }else{
+    print('已建',M-56,cy-24);print('精准',M,cy-24);print(best>oldBest&&!paused?'新纪录':'最高',M+56,cy-24,'#ad4e20');
+    [height(),perfectCount,best].forEach((n,i)=>latin(n,M+(i-1)*56,cy-10,i===2?'#ad4e20':ink,n>=1000?1:2))
+  }
+}
+function board(t){
+  let base=floorY+round(camera),y=base-height()*roomHeight;
+  hotel(base,t,false);
+  for(let i=height()-1;i>=0;i--){
+    let f=floors[i],v=base-(i+1)*roomHeight;
+    if(v>H)break;
+    if(!landing||i!==height()-1)room(M+f.x,v,f.w,i+1)
+  }
+  const missed=after==='over',finished=after==='won';
+  for(const s of scraps)if(s.i!==landing?.level)room(M+s.x,base+s.y,s.w,s.i);
+  if(landing){
+    const v=round(y-35*(1-((sim-landing.at)/.105)**2));
+    room(M+landing.x,v,landing.w,landing.level);
+    if(landing.w>=23)cat(M+landing.x-1,v,1,t,landing.level-1)
+  }else if(!missed&&!finished){
+    const u=round(M+moving.x),v=round(y-roomHeight-35-min(0,sim-lastHit-.16)*78);
+    const prev=top(),perfect=abs(moving.x-prev.x)<=min(6.2,prev.w*.45);
+    const light=perfect?'#ffff86':'#ffffff';
+    for(let d of [-1,1])for(let a=0;a<33;a+=6){
+      let x=round(u+d*(moving.w-1)*.5);
+      rect(x-1,y-a-5,3,4,'#4983a8');rect(x,y-a-5,1,3,light)
+    }
+    let left=round(M+prev.x-prev.w/2);
+    rect(left,y-2,prev.w,2,perfect?'#ffef44':'#fff8dd');
+    rect(left,y-1,prev.w,1,perfect?'#f38a26':'#e37338');
+    room(u,v,moving.w,height()+1);
+    if(moving.w>=23)cat(u-1,v,1,t,height());
+    else{shine(u,v-6,4,ink);shine(u,v-6,3,gold)}
+    for(let j=0;j<3;j++)rect(u-2+j,y-17+j,5-2*j,1,ink)
+  }else if(finished)cat(M+top().x,y,1,t,0);
+  for(let p of sparks)shine(M+p.x,base+p.y,p.life>.3?2:1,p.c);
+  let msgY=topPad+52;
+  if(messageTime>0&&mode==='play'){
+    let [word,tail]=message.split(' ');
+    let yy=msgY+2-round((1-messageTime)*6);
+    print(word,M-(tail?12:0),yy,white,11,1,ink);
+    if(tail)latin(tail,M+(word==='扩建'?12:24),yy-4,ink)
+  }
+  const hudY=topPad+11;
+  const count=height()<goal?height()+'/'+goal:''+height();
+  if(W>=265){
+    panel(M-38,hudY,76,24,ink,'#173056',dark);
+    latin(count,M-7,hudY+(count.length<6?4:7),white,count.length<6?2:1,1);print('层',M+26,hudY+12,gold)
+  }else{
+    panel(M-29,hudY,58,24,ink,'#173056',dark);
+    latin(count,M,hudY+(count.length<6?4:7),white,count.length<6?2:1)
+  }
+  const hintY=H-bottomPad-20;
+  if(mode==='play'){
+    if(height()<2){
+      panel(M-69,hintY-14,138,25);print(portrait?'对齐时点击放置':'对齐时点击或按空格键',M,hintY-2)
+    }else if(height()<goal){
+      panel(M-50,hintY-11,100,17);
+      for(let j=0;j<goal;j++){rect(M-42+7*j,hintY-6,6,6,ink);rect(M-41+j*7,hintY-5,4,4,j<height()?gold:'#ffe9be')}
+    }
+  }
+}
+function draw(){
+  draws=0;
+  const home=mode==='home'||mode==='help',t=lowMotion?0:home?titleTime:sim;
+  landscape(t);grove(round(camera));
+  if(home){
+    hotel(floorY,t,true);
+    brand(lowMotion?0:round(sin(t*2)*1.2));
+    print(portrait?'点击画面放置客房':'点击或按空格放置',M,H-bottomPad-20,white,12,1,ink);
+    if(!lowMotion){
+      const a=sin(t*1.9);
+      for(let j=0;j<3;j++)shine(M+36+j*5,floorY-46-j*12+(j%2?a:-a)*2,2+j%2,white);
+    }
+  }else board(t);
+  highscore();
+  if(!['home','play','fall'].includes(mode))dialog();
+  for(let b of controls)button(b);
+  ctx.putImageData(frame,0,0)
+}
+function resize(){
+  const rw=max(1,canvas.clientWidth),rh=max(1,canvas.clientHeight);
+  const scale=max(min(rw/216,rh/320),rw/1700,rh/1250);
+  W=max(216,round(rw/scale));H=max(320,round(rh/scale));M=round(W/2);
+  portrait=W<315;
+  canvas.width=W;canvas.height=H;
+  let safe=$('safe').getBoundingClientRect();
+  sidePad=round(max(safe.left,rw-safe.right)/scale);
+  topPad=round(safe.top/scale);bottomPad=round((rh-safe.bottom)/scale);
+  floorY=round(H*.75)-52-round(bottomPad*.55);
+  frame=ctx.createImageData(W,H);px=new Uint32Array(frame.data.buffer);
+  coast();
+  camera=targetCamera();
+  if(moving)moving.x=clamp(moving.x,-travel(),travel());
+  layout();draw()
+}
+function primary(){
+  if(elapsed<grace)return;
+  if(mode==='home'||mode==='over')start();
+  else if(mode==='play')drop();
+  else if(mode==='help')change('home');
+  else if(mode==='pause')pause();
+  else if(mode==='won'){after='';spawn();lastHit=sim;change('play');announce('继续挑战最高纪录')}
+}
+function action(id){
+  if(id==='sound'){
+    sound=!sound;save(soundKey,sound?'on':'off');awaken();tone(560,760,.11);layout();return
+  }
+  awaken();
+  if(id==='mainBtn')primary();
+  if(id==='altBtn'&&elapsed>=grace){if(mode==='pause')start();else home()}
+  if(id==='menu'){
+    if(mode==='home')change('help');
+    else if(mode==='play'||mode==='pause')pause();
+    else if(mode!=='fall')home()
+  }
+}
+function home(){
+  camera=0;floors=[];landing=null;moving=null;after='';messageTime=0;streak=0;perfectCount=0;
+  change('home')
+}
+for(let id of ['mainBtn','altBtn','menu','sound']){
+  let b=$(id);
+  b.addEventListener('click',()=>{b.blur();action(id)});
+  b.addEventListener('pointerenter',e=>{if(e.pointerType==='mouse')hover=id});
+  b.addEventListener('pointerleave',()=>{if(hover===id)hover='';held=''});
+  b.addEventListener('pointerdown',()=>held=id)
+}
+window.addEventListener('pointerup',()=>held='');
+window.addEventListener('pointercancel',()=>held='');
+canvas.addEventListener('pointerdown',e=>{
+  if(e.button!==0||!e.isPrimary)return;
+  e.preventDefault();document.activeElement?.blur?.();awaken();
+  if(mode==='play')drop();
+});
+window.addEventListener('keydown',e=>{
+  if(e.metaKey||e.ctrlKey||e.altKey)return;
+  const k=e.key.toLowerCase();
+  if((k===' '||k==='enter')&&e.target.tagName==='BUTTON')return;
+  if(![' ','enter','escape','p','r','m'].includes(k))return;
+  e.preventDefault();if(e.repeat)return;
+  if(k===' '||k==='enter'){awaken();primary()}
+  else if(k==='p'||k==='escape'){if(mode==='help')home();else pause()}
+  else if(k==='m')action('sound');
+  else if(k==='r'&&mode!=='help'){awaken();start()}
+});
+function backgroundPause(){if(mode==='play')pause();held='';hover=''}
+addEventListener('blur',backgroundPause);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)backgroundPause()});
+addEventListener('resize',resize);
+function state(){
+  return {scene:mode,score:height(),best,goal,perfectCount,streak,sound,top:{x:top().x,w:top().w},
+    moving:mode==='play'||mode==='pause'?{...moving}:null,camera,
+    result:mode==='over'?'lost':mode==='won'?'won':null}
+}
+window.__OHMYGAME_PLAYTEST__=state;
+window.__omGame={
+  getState:()=>({...state(),phase:mode,selfId:'player-1',players:{'player-1':{connected:true,x:moving?.x||0,y:height(),z:0}}}),
+  getStats:()=>({fps,drawCalls:draws,triangles:0,entities:height()+sparks.length+scraps.length+1,tick}),
+  sendAction(command){
+    switch(command?.type||command){
+      case 'start':case 'restart':start();break;
+      case 'drop':drop();break;
+      case 'pause':pause();break;
+      case 'continue':primary();break;
+    }
+    return state()
+  },
+  runSelfTests(){
+    const b={x:0,w:80};
+    return {trim:settle(b,{x:30,w:80},0).w===50,miss:settle(b,{x:80,w:80},2)===null,
+      perfect:settle(b,{x:-2,w:80},0).x===0,bonus:settle(b,b,2).w===89}
+  }
+};
+let prevTime=null,frameCount=0,fpsTime=0,lastPaint='';
+function loop(ms){
+  const dt=prevTime===null?0:clamp((ms-prevTime)/1000,0,.06);prevTime=ms;
+  if(!document.hidden){
+    frameCount++;fpsTime+=dt;
+    if(fpsTime>=1){fps=round(frameCount/fpsTime);fpsTime=frameCount=0}
+    step(dt);
+    const key=[mode,hover,held,sound,W,H].join('/');
+    if(mode==='play'||mode==='fall'||(mode==='home'&&!lowMotion)||key!==lastPaint){
+      draw();lastPaint=key
+    }
+  }
+  requestAnimationFrame(loop)
+}
+resize();requestAnimationFrame(loop)
+})();
+</script>
+</body>
+</html>
