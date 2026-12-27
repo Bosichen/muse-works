@@ -1,0 +1,893 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="openplay-orientation" content="landscape"><title>月见花庭</title>
+<style>html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden;touch-action:none;user-select:none;background:#102842}canvas{display:block}</style></head>
+<body><canvas id="screen" width="1280" height="720" aria-label="月见花庭"></canvas>
+<script>
+const flowers = ['樱花','绣球','金桂','铃兰','月兰','青苔','芳华'];
+const levels = [
+  ['初绽',18,4,[[0,15]]],
+  ['绣球径',20,4,[[1,18],[2,12]]],
+  ['苔痕',22,4,[[5,10]]],
+  ['月兰降临',24,5,[[4,10]]],
+  ['藤蔓墙',24,5,[[5,8],[6,3000]]],
+  ['花庭苏醒',26,5,[[0,12],[1,12],[2,12],[5,12]]]
+];
+const gardenGifts = ['流萤灯','紫藤花','双生菇','蝶舞','花篱','金月'];
+const giftCost = [1,3,5,7,10,13];
+const neighbors = index => [index-7,index+7,index%7 ? index-1 : -1,index%7<6 ? index+1 : -1].filter(other => other>=0 && other<49);
+
+function createGame(sound, save, data = {}) {
+  const meta = {version:2, stars:[0,0,0,0,0,0], counts:[0,0,0,0,0], best:0, cascade:0, gifts:0, ...data};
+  const state = {meta, time:0, attempts:Array(6).fill(0)};
+  let seed;
+  function random(limit) {
+    seed = seed * 16807 % 2147483647;
+    return Math.floor(seed / 2147483647 * limit);
+  }
+  function tile() { return {kind:random(levels[state.level][2]), power:''}; }
+  function start(level = state.level) {
+    seed = 48271 + level * 2777 + state.attempts[level]++ * 7919;
+    Object.assign(state,{level, mode:'play', panel:'', moves:levels[level][1], goals:levels[level][3],
+      progress:Array(7).fill(0), moss:Array(49).fill(0), selected:-1, cursor:24, busy:0, phase:'',
+      tools:[1,1,1], hammer:false, chain:1, window:0, cascade:0, peak:0, rescue:true, stars:0,
+      tutorial:level===0, hint:null, hintTime:0, effects:[], message:'', notice:0, falls:[], pair:null});
+    const layout = [8,12,36,40,16,18,30,32,22,26,3,45];
+    const obstacle = state.goals.find(goal => goal[0]===5);
+    if (obstacle) layout.slice(0,obstacle[1]).forEach(index => state.moss[index]=level===4 ? 2 : 1);
+    const fixed = {17:0,21:2,22:0,23:0,24:1,25:0,26:3};
+    do {
+      state.board = [];
+      for (let index=0;index<49;index++) {
+        const piece=tile();
+        if (state.tutorial && index in fixed) piece.kind=fixed[index];
+        else while ((index%7>=2 && state.board[index-1].kind===piece.kind && state.board[index-2].kind===piece.kind) ||
+          (index>=14 && state.board[index-7].kind===piece.kind && state.board[index-14].kind===piece.kind)) piece.kind=tile().kind;
+        state.board.push(piece);
+      }
+    } while (groups().length || !legal());
+    if (level===3) state.board[24].power='moon';
+    if (state.tutorial) state.hint=[17,24];
+  }
+  function groups() {
+    const found=[];
+    for (const stride of [1,7]) for (let line=0;line<7;line++) {
+      let run=[];
+      for (let offset=0;offset<=7;offset++) {
+        const index=(stride===1 ? line*7 : line)+stride*offset;
+        if (run.length && (offset===7 || state.board[run[0]].kind!==state.board[index].kind)) {
+          if (run.length>=3) found.push({cells:run, stride});
+          run=[];
+        }
+        run.push(index);
+      }
+    }
+    return found;
+  }
+  function exchange(first,second) {
+    const board=state.board;
+    [board[first],board[second]]=[board[second],board[first]];
+  }
+  function direct(first,second) {
+    const left=state.board[first].power, right=state.board[second].power;
+    return left==='moon' || right==='moon' || !!(left && right);
+  }
+  function valid(first,second) {
+    if (direct(first,second)) return true;
+    exchange(first,second);
+    const result=groups().length>0;
+    exchange(first,second);
+    return result;
+  }
+  function legal() {
+    for (let index=0;index<49;index++) for (const other of neighbors(index)) {
+      if (other>index && valid(index,other)) return [index,other];
+    }
+    return null;
+  }
+  function notify(text) { state.message=text; state.notice=1.65; }
+  function shuffle() {
+    const discard=state.board.map((piece,index)=>piece.power ? -1 : index).filter(index=>index>=0);
+    for (let trial=0;trial<300;trial++) {
+      for (let index=discard.length-1;index>0;index--) exchange(discard[index],discard[random(index+1)]);
+      if (!groups().length && legal()) break;
+      if (trial>=60) for (const index of discard) state.board[index]=tile();
+    }
+    state.selected=-1; state.hint=null; state.tutorial=false;
+    state.phase='wind'; state.busy=.32;
+    notify('清风重排'); sound('orchid');
+  }
+  function swap(first,second) {
+    if (state.mode!=='play' || state.panel || state.busy || !neighbors(first).includes(second)) return false;
+    state.selected=-1; state.pair=[first,second];
+    const good=valid(first,second);
+    state.phase=good ? 'swap' : 'bounce'; state.busy=good ? .15 : .22;
+    sound(good ? 'swap' : 'invalid');
+    if (!good) {notify('相邻三朵同色才能绽放'); return false;}
+    state.tutorial=false; state.hint=null; state.notice=0; state.moves--;
+    state.chain=state.window>0 ? Math.min(3,state.chain+.5) : 1;
+    state.cascade=0;
+    return true;
+  }
+  function burst(runs,pair,hammer) {
+    const board=state.board, hits=new Set(), gifts=new Map(), crossed=new Set();
+    for (const run of runs) for (const index of run.cells) {
+      if (hits.has(index)) crossed.add(index);
+      hits.add(index);
+    }
+    for (const index of crossed) if (!board[index].power) gifts.set(index,'bomb');
+    for (const run of runs) {
+      if (run.cells.length<4 || run.cells.some(index=>crossed.has(index))) continue;
+      const candidates=[...(pair || []).slice().reverse(),run.cells[Math.floor(run.cells.length/2)],...run.cells];
+      const origin=candidates.find(index=>run.cells.includes(index) && !board[index].power);
+      if (origin!==undefined) gifts.set(origin,run.cells.length>=5 ? 'moon' : run.stride===1 ? 'row' : 'col');
+    }
+    if (pair && direct(...pair)) pair.forEach(index=>hits.add(index));
+    if (hammer!==undefined) hits.add(hammer);
+    let special=gifts.size>0;
+    for (const index of hits) {
+      const piece=board[index];
+      if (!piece.power) continue;
+      special=true;
+      const partner=pair && pair.includes(index) ? board[pair[0]+pair[1]-index] : piece;
+      for (let other=0;other<49;other++) {
+        const across=Math.abs(index%7-other%7), down=Math.abs(Math.floor(index/7)-Math.floor(other/7));
+        if ((piece.power==='moon' && (board[other].kind===partner.kind || (partner!==piece && partner.power==='moon'))) ||
+            (piece.power==='row' && !down) || (piece.power==='col' && !across) ||
+            (piece.power==='bomb' && across<=1 && down<=1)) hits.add(other);
+      }
+    }
+    const brushed=new Set();
+    for (const index of hits) {
+      const kind=board[index].kind;
+      state.progress[kind]++; meta.counts[kind]++;
+      state.effects.push({index,kind,age:0,power:board[index].power});
+      brushed.add(index);
+      if (hammer===undefined) neighbors(index).forEach(other=>brushed.add(other));
+    }
+    for (const index of brushed) if (state.moss[index] && --state.moss[index]===0) state.progress[5]++;
+    state.cascade++;
+    state.peak=Math.max(state.peak,state.cascade);
+    state.progress[6]+=Math.round(hits.size*40*state.cascade*state.chain);
+    state.hits=hits; state.gifts=gifts; state.phase='bloom'; state.busy=.19;
+    sound(special ? 'special' : 'match',1,Math.min(1.75,.95+state.cascade*.1));
+    if (special || state.cascade>1) notify(special ? '月华绽放！' : state.cascade+' 连消！');
+  }
+  function drop() {
+    state.falls=Array(49).fill(0);
+    for (let column=0;column<7;column++) {
+      let dest=column+42;
+      for (let index=dest;index>=0;index-=7) {
+        if (state.hits.has(index) && !state.gifts.has(index)) continue;
+        const piece=state.board[index];
+        if (state.gifts.has(index)) piece.power=state.gifts.get(index);
+        state.board[dest]=piece; state.falls[dest]=(dest-index)/7; dest-=7;
+      }
+      const distance=Math.floor(dest/7)+1;
+      for (;dest>=0;dest-=7) { state.board[dest]=tile(); state.falls[dest]=distance; }
+    }
+    state.phase='fall'; state.busy=.26;
+  }
+  function finish() {
+    state.window=5;
+    meta.best=Math.max(meta.best,state.progress[6]); meta.cascade=Math.max(meta.cascade,state.peak);
+    if (state.goals.every(([kind,count])=>state.progress[kind]>=count)) {
+      state.mode='won'; sound('victory');
+      state.stars=state.moves>=8 && state.peak>=3 ? 3 : state.moves>=4 || state.progress[6]>=4000 ? 2 : 1;
+      meta.stars[state.level]=Math.max(meta.stars[state.level],state.stars);
+      const total=meta.stars.reduce((sum,num)=>sum+num,0);
+      meta.gifts=giftCost.filter(cost=>cost<=total).length;
+    } else if (!state.moves) {state.mode='over';sound('over');}
+    else if (!legal()) shuffle();
+    save(meta);
+  }
+  function use(index) {
+    if (state.busy || state.mode!=='play' || state.panel) return;
+    if (index===2 && state.hammer) {state.hammer=false; return;}
+    if (!state.tools[index]) return notify('本关已用完');
+    state.hammer=false; state.selected=-1;
+    if (index===2) {state.hammer=true;state.hint=null;return;}
+    state.tools[index]--;
+    if (index===1) shuffle();
+    else {state.hint=legal();state.hintTime=5;sound('select');}
+  }
+  function pick(index) {
+    if (state.busy || state.panel || state.mode!=='play' || index<0 || index>=49) return;
+    state.cursor=index;
+    if (state.hammer) {
+      state.tools[2]--; state.hammer=false; state.tutorial=false; state.hint=null; state.cascade=0;
+      burst([],null,index);
+    } else if (state.selected>=0 && neighbors(state.selected).includes(index)) swap(state.selected,index);
+    else {state.selected=state.selected===index ? -1 : index; sound('select');}
+  }
+  function step(delta) {
+    state.time+=delta;
+    if (state.panel || state.mode!=='play') return;
+    state.notice=Math.max(0,state.notice-delta);
+    state.effects=state.effects.filter(effect=>(effect.age+=delta)<.63);
+    if (!state.busy) {
+      state.window=Math.max(0,state.window-delta);
+      if (!state.window) state.chain=1;
+      if (!state.tutorial && (state.hintTime-=delta)<=0) state.hint=null;
+      return;
+    }
+    if ((state.busy-=delta)>0) return;
+    const phase=state.phase; state.busy=0; state.phase='';
+    if (phase==='swap') {exchange(...state.pair);burst(groups(),state.pair);}
+    else if (phase==='bloom') drop();
+    else if (phase==='fall' || phase==='wind') {
+      const runs=groups();
+      if (runs.length) burst(runs);
+      else if (phase==='fall') finish();
+      else if (!legal()) shuffle();
+    }
+  }
+  function rescue() {
+    if (state.mode!=='over' || !state.rescue) return;
+    state.mode='play'; state.moves=5; state.rescue=false;
+    if (!legal()) shuffle();
+  }
+  const next=meta.stars.findIndex(stars=>!stars);
+  start(next<0 ? 5 : next);
+  return {state,start,swap,pick,step,use,rescue,groups,legal,valid};
+}
+
+const instructions=['滑动或依次点选相邻花朵，三朵同色消除','四连生成方向露珠，消除整行或整列','转角连成花火弹，炸开周围九格','五连得满月花，交换清同色，双特殊可互换','在藤蔓上或相邻消除，每次剥去一层','五秒内再消可叠加连绽，最高三倍'];
+function boardArea() {
+  const size=mobile ? 344 : 511;
+  const center=mobile ? width/2 : width*.658;
+  const base=mobile ? (height+(feed ? 11 : 39))/2 : 286;
+  return {size,center,base,left:center-size/2,top:base-size/2,cell:size/7};
+}
+function gardenScene() {
+  const title=game.panel==='title';
+  backdrop(mobile ? title ? 'gate' : 'tall' : 'wide');
+  const bottom=world.top+world.height,right=world.left+world.width;
+  const scope=mobile ? 1 : 1.65;
+  for (const side of [0,1]) {
+    const edge=side ? right : world.left,sign=side ? -1 : 1;
+    sprite('vine',edge+sign*25*scope,world.top+28*scope,99*scope,undefined,!!side);
+    const lantern=edge+sign*44*scope,base=world.top+(94+3*Math.sin(game.time*1.7+side))*scope;
+    line([[lantern,world.top],[lantern,base]],'#a1754e',1.7);
+    glow(lantern,base,63*scope,'#ff9b4377');sprite('lantern',lantern,base,34*scope);
+    sprite('bush',edge+sign*32*scope,bottom-20*scope,136*scope);
+    sprite('mushrooms',edge+sign*6*scope,bottom-61*scope,54*scope);
+  }
+  const gifts=['lamp','vine','mushrooms','butterfly','bush','crescent'];
+  for (let index=0;index<game.meta.gifts;index++) {
+    const center=mobile ? [63,290,322,93,140,327][index] : [76,378,309,135,97,352][index];
+    const base=mobile ? [height-55,27,height-65,112,height-9,113][index] : [437,28,448,213,548,181][index];
+    glow(center,base,55,'#ffeb8c66');sprite(gifts[index],center,base,scope*(index===1 ? 74 : 41));
+  }
+  for (let index=0;index<42;index++) {
+    const center=world.left+((index*.618+Math.sin(game.time*.4+index)*.023+1)%1)*world.width;
+    const base=world.top+((index*.329-game.time*.015%1+1)%1)*world.height;
+    const radius=1.5+Math.sin(game.time*2+index)*.85;
+    glow(center,base,radius*6,'#ffdf6088');circle(center,base,radius*.75,'#fff2a4');
+  }
+}
+function rabbit(center,base,span) {
+  const happy=game.phase==='bloom' || game.mode==='won';
+  glow(center,base,span*.98,'#fff2aa55');
+  sprite('bunny'+(happy ? 2 : game.time%4<.24 ? 1 : Math.floor(game.time/6)%2 ? 3 : 0),center,base+Math.sin(game.time*2.5)*3,span);
+  if (game.meta.stars[5]) sprite('flower0',center-span*.22,base-span*.32,span*.19);
+}
+function drawTile(piece,center,base,cell) {
+  const span=cell*(piece.kind===3 ? .83 : .86);
+  circle(center,base+cell*.09,cell*.39,'#05142a77');
+  if (piece.power) glow(center,base,cell*.76,'#fff09bda');
+  sprite(piece.power==='moon' ? 'moon' : 'flower'+piece.kind,center,base,span);
+  if (piece.power==='row' || piece.power==='col') {
+    ctx.save();ctx.translate(center,base);
+    if (piece.power==='col') ctx.rotate(Math.PI/2);
+    for (const direction of [-1,1]) {
+      const offset=cell*direction;
+      const points=[[offset*.24,-cell*.16],[offset*.45,0],[offset*.24,cell*.16]];
+      line(points,'#145065',7);line(points,'#caffff',4);
+    }
+    sprite('dew',0,0,cell*.44);ctx.restore();
+  } else if (piece.power==='bomb') {
+    sprite('star',center,base,cell*.62);
+    for (let corner=0;corner<4;corner++) circle(center+(corner%2 ? .34 : -.34)*cell,base+(corner<2 ? .34 : -.34)*cell,cell*.065,'#fff8a1');
+  }
+}
+let tileLayer,tileMask,maskLayout;
+function maskedTiles(left,top,size,cell,column,row) {
+  if (!tileLayer) {
+    tileLayer=document.createElement('canvas');
+    tileMask=document.createElement('canvas');
+  }
+  const ratioX=canvas.width/viewWidth,ratioY=canvas.height/viewHeight;
+  const startX=Math.floor((originX+left*scale)*ratioX),startY=Math.floor((originY+top*scale)*ratioY);
+  const pixelsWide=Math.ceil((originX+(left+size)*scale)*ratioX)-startX;
+  const pixelsHigh=Math.ceil((originY+(top+size)*scale)*ratioY)-startY;
+  const transform=[scale*ratioX,0,0,scale*ratioY,originX*ratioX-startX,originY*ratioY-startY];
+  const layout=[pixelsWide,pixelsHigh,left,top,size,...transform].join(',');
+  const screen=ctx;
+  try {
+    if (maskLayout!==layout) {
+      tileMask.width=tileLayer.width=pixelsWide;
+      tileMask.height=tileLayer.height=pixelsHigh;
+      ctx=tileMask.getContext('2d');
+      ctx.setTransform(...transform);
+      box(left,top,size,size,11,'#fff');
+      maskLayout=layout;
+    }
+    ctx=tileLayer.getContext('2d');
+    ctx.clearRect(0,0,pixelsWide,pixelsHigh);
+    ctx.setTransform(...transform);
+    drawTiles(cell,column,row);
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.globalCompositeOperation='destination-in';
+    ctx.drawImage(tileMask,0,0);
+    ctx.globalCompositeOperation='source-over';
+  } finally {
+    ctx=screen;
+  }
+  screen.save();screen.setTransform(1,0,0,1,0,0);
+  screen.drawImage(tileLayer,startX,startY);screen.restore();
+}
+function board() {
+  const {size,center,base,left,top,cell}=boardArea();
+  plaque(center,base,size+24,size+24,'plum',23);
+  box(left-6,top-6,size+12,size+12,15,'#102338','#cbac77',2);
+  for (const horizontal of [left-5,left+size+5]) for (const vertical of [top-5,top+size+5]) sprite('star',horizontal,vertical,cell*.32);
+  const column=index=>left+(index%7+.5)*cell,row=index=>top+(Math.floor(index/7)+.5)*cell;
+  for (let index=0;index<49;index++) {
+    const across=column(index),down=row(index),moss=game.moss[index];
+    const suggested=game.hint && game.hint.includes(index);
+    const selected=game.selected===index || game.keyboard && game.cursor===index;
+    const palette=moss ? ['#8db559','#326d51'] : index%2 ? ['#315471','#233950'] : ['#42637e','#2b485f'];
+    box(across-cell*.48,down-cell*.48,cell*.96,cell*.96,cell*.17,gradient(down-cell*.5,cell,...palette),selected ? '#fff' : suggested ? '#ffd264' : '#7cbed638',selected || suggested ? 3 : 1);
+    if (suggested) glow(across,down,cell*.77,'rgba(255,196,60,'+(.56+.27*Math.sin(game.time*5))+')');
+  }
+  maskedTiles(left-2,top-2,size+4,cell,column,row);
+  boardEffects(left,top,size,cell,column,row);
+}
+function drawTiles(cell,column,row) {
+  for (let index=0;index<49;index++) {
+    let across=column(index),down=row(index),span=cell;
+    if (game.phase==='fall') down-=cell*game.falls[index]*(game.busy/.26)**2;
+    if (game.phase==='wind') span*=.15+.85*Math.abs(Math.cos(game.busy/.32*Math.PI));
+    if (game.phase==='bloom' && game.hits.has(index)) span*=game.busy/.19;
+    if (['swap','bounce'].includes(game.phase) && game.pair.includes(index)) {
+      const other=game.pair[0]+game.pair[1]-index;
+      const amount=game.phase==='swap' ? 1-game.busy/.15 : .43*Math.sin(game.busy/.22*Math.PI);
+      across+=(column(other)-across)*amount;down+=(row(other)-down)*amount;
+    }
+    drawTile(game.board[index],across,down,span);
+    if (game.moss[index]) {
+      sprite('vine',column(index),row(index)+cell*.29,cell*.81,cell*.39);
+      if (game.moss[index]===2) sprite('vine',column(index),row(index)-cell*.29,cell*.82,cell*.4,true);
+    }
+  }
+}
+function boardEffects(left,top,size,cell,column,row) {
+  for (const effect of game.effects) {
+    const across=column(effect.index),down=row(effect.index),amount=effect.age/.63;
+    ctx.save();ctx.globalAlpha=1-amount;
+    glow(across,down,cell*.81,'#fff9a5');
+    if (effect.power==='row') line([[left,down],[left+size,down]],'#aaffff',8);
+    if (effect.power==='col') line([[across,top],[across,top+size]],'#aaffff',8);
+    for (let petal=0;petal<7;petal++) {
+      const angle=petal*6.28/7+effect.index;
+      sprite(petal%2 ? 'dew' : 'flower'+effect.kind,across+Math.cos(angle)*amount*cell,down+Math.sin(angle)*amount*cell,cell*.23);
+    }
+    ctx.restore();
+  }
+  if (game.hint && !game.busy) {
+    const [first,second]=game.hint,amount=.23+.48*(game.time%1.25)/1.25;
+    ctx.save();ctx.translate(column(first)+(column(second)-column(first))*amount,row(first)+(row(second)-row(first))*amount);
+    ctx.rotate(Math.atan2(row(second)-row(first),column(second)-column(first)));
+    for (const [color,stroke] of [['#833f1d',12],['#fff7bd',7]]) {
+      line([[-11,0],[12,0]],color,stroke);line([[2,-10],[12,0],[2,10]],color,stroke);
+    }
+    ctx.restore();
+  }
+}
+function objectives(center,base,span) {
+  const area=span/game.goals.length;
+  game.goals.forEach(([kind,count],index)=>{
+    const across=center-span/2+area*(index+.5),size=Math.min(mobile ? 33 : 41,area*.38);
+    const done=game.progress[kind]>=count;
+    sprite(kind===5 ? 'vine' : kind===6 ? 'star' : 'flower'+kind,across-Math.min(53,area*.315),base,size);
+    text(Math.min(count,game.progress[kind])+'/'+count,across+Math.min(23,area*.163),base,mobile ? 19 : 23,done ? 'mint' : 'ivory',area*.59);
+  });
+}
+function renderGame() {
+  gardenScene();
+  if (game.panel==='title') return;
+  const {center,top,size}=boardArea(),level=levels[game.level];
+  const status=game.hammer ? '选择要敲碎的一格' : game.notice ? game.message : game.tutorial ? (feed ? '轻点金框，试试四连' : '沿箭头滑动，触发四连') : '芳华 '+game.progress[6]+'    连绽 ×'+game.chain;
+  if (mobile) {
+    const header=Math.max(30,top*.2),goal=top-51;
+    sprite('title',195,header,189);
+    iconButton('book',39,header,40);iconButton('pause',351,header,40);
+    const tall=top>182;
+    const middle=header+(goal-header)*.48;
+    if (tall) rabbit(78,goal-55,Math.min(88,(goal-header-44)*.78));
+    text('第 '+(game.level+1)+' 关  ·  '+level[0],tall ? 221 : 195,middle,20,'gold');
+    plaque(195,goal,351,55,'glass');
+    text('余 '+game.moves+' 步',63,goal,19,'gold',84);
+    line([[111,goal-16],[111,goal+16]],'#ffe5ac66');objectives(229,goal,226);
+  } else {
+    const column=width*.205;
+    sprite('title',column,71,340);
+    iconButton('book',width-54,57,55);iconButton('pause',width-54,129,55);
+    rabbit(column,254,171);
+    sprite('butterfly',column+111+Math.sin(game.time)*13,208+Math.sin(game.time*2)*16,59);
+    plaque(column,432,360,155,'glass',23);
+    plaque(column,351,259,47,'jade');text('第 '+(game.level+1)+' 关  ·  '+level[0],column,350,23,'gold');
+    text('剩余 '+game.moves+' 步',column,405,26,'gold');
+    objectives(column,462,324);
+    text('芳华 '+game.progress[6]+'    连绽 ×'+game.chain,column,548,21,'mint');
+    meter(column,576,234,9,game.window/5);
+    text(game.hammer || game.notice || game.tutorial ? status : '交换相邻花朵，收集目标',column,610,21,'gold');
+  }
+  board();
+  const bottom=top+size;
+  const toolsY=mobile ? bottom+Math.min(112,(height-bottom)*.51) : 605;
+  if (mobile) {
+    text(status,195,bottom+36,18,'gold',352);
+    if (game.window>0) meter(195,bottom+52,154,6,game.window/5);
+  }
+  if (!feed) for (let index=0;index<3;index++) {
+    const across=center+(index-1)*(mobile ? 119 : 180);
+    button('tool'+index,across,toolsY,mobile ? 108 : 161,mobile ? 47 : 57,['提示','洗牌','花锤'][index]+' '+game.tools[index],index===2 && game.hammer,['dew','butterfly','bud'][index]);
+  }
+  if (mobile && !feed && height-toolsY>78) {
+    text('芳华 '+game.progress[6]+'    最高连消 '+game.peak+' 次',195,toolsY+54,16,'ivory');
+    sprite('star',86,toolsY+54,19);
+  }
+}
+function renderPanel() {
+  if (game.panel==='title') {
+    controls.length=0;
+    const center=width/2;
+    sprite('title',center,height*.21,mobile ? 327 : 570);
+    rabbit(center,height*.52,mobile ? 157 : 189);
+    button('close',center,height*.79,247,60,'回到花庭',true);
+    return;
+  }
+  const {center,top,span}=modal('花庭手札',552);
+  for (let index=0;index<6;index++) {
+    const across=center+(index%2 ? 1 : -1)*span*.23,base=top+78+Math.floor(index/2)*57;
+    const unlocked=!index || game.meta.stars[index-1];
+    const label=unlocked ? (index+1)+' '+levels[index][0]+'  '+('★'.repeat(game.meta.stars[index])) : '尚未开放';
+    button('level'+index,across,base,span*.42,43,label,false);
+  }
+  text('花种图鉴  ·  最高连消 '+game.meta.cascade+' 次',center,top+249,19,'gold');
+  game.meta.counts.forEach((count,index)=>{
+    const across=center+(index-2)*span*.17;
+    sprite('flower'+index,across,top+292,34);text(count,across,top+327,17);
+  });
+  text('花庭装扮  ·  已点亮 '+game.meta.gifts+'/6',center,top+370,19,'gold');
+  gardenGifts.forEach((name,index)=>text(name+' '+giftCost[index]+'★',center+(index%3-1)*span*.29,top+407+Math.floor(index/3)*34,16,index<game.meta.gifts ? 'mint' : 'ivory',span*.27));
+  button('close',center,top+500,191,45,'返回',true);
+}
+function renderResult() {
+  const won=game.mode==='won',last=game.level===5;
+  const {center,top,span}=modal(won ? last ? '花庭苏醒' : '繁花盛放' : '花期暂歇',432);
+  if (won) for (let index=0;index<3;index++) sprite('star',center+(index-1)*70,top+94,56,undefined,false,index<game.stars ? 1 : .25);
+  else text('还差 '+game.goals.filter(([kind,count])=>game.progress[kind]<count).map(([kind,count])=>flowers[kind]+'×'+(count-game.progress[kind])).join('  '),center,top+95,20,'gold',span-36);
+  text('芳华 '+game.progress[6]+'  ·  最高连消 '+game.peak+' 次',center,top+157,20,'ivory');
+  text('花庭星星 '+game.meta.stars.reduce((sum,num)=>sum+num,0)+'    装扮 '+game.meta.gifts+'/6',center,top+206,19,'mint');
+  if (won) button(last ? 'book' : 'next',center,top+274,229,53,last ? '选关摘星' : '下一关',true);
+  else if (game.rescue) button('rescue',center,top+274,229,53,'免费续玩 +5 步',true);
+  button('retry',center,top+357,219,49,'重新挑战',!won && !game.rescue);
+}
+function handleAction(id) {
+  if (id==='retry') sim.start();
+  if (id==='rescue') sim.rescue();
+  if (id==='next') sim.start(game.level+1);
+  if (id.startsWith('tool')) sim.use(+id.slice(4));
+  if (id.startsWith('level')) {
+    const level=+id.slice(5);
+    if (!level || game.meta.stars[level-1]) sim.start(level);
+  }
+}
+function atCell(point) {
+  const {cell,left,top}=boardArea();
+  const column=Math.floor((point.horizontal-left)/cell),row=Math.floor((point.vertical-top)/cell);
+  return column>=0 && column<7 && row>=0 && row<7 ? row*7+column : -1;
+}
+function beginInput(point) {point.index=atCell(point);game.keyboard=false;}
+function dragInput(origin,current) {
+  if (origin.done || origin.index<0 || game.hammer) return;
+  const across=current.horizontal-origin.horizontal,down=current.vertical-origin.vertical;
+  if (Math.max(Math.abs(across),Math.abs(down))<boardArea().cell*.28) return;
+  origin.done=true;sim.swap(origin.index,origin.index+(Math.abs(across)>Math.abs(down) ? Math.sign(across) : Math.sign(down)*7));
+}
+function endInput(origin,current) {
+  if (!origin || !current) return;
+  dragInput(origin,current);
+  if (!origin.done) sim.pick(origin.index);
+}
+function keyInput(key,down) {
+  if (!down) return;
+  const step={a:-1,d:1,w:-7,s:7,arrowleft:-1,arrowright:1,arrowup:-7,arrowdown:7}[key];
+  game.keyboard=true;
+  if (step && neighbors(game.cursor).includes(game.cursor+step)) game.cursor+=step;
+  if (key===' ' || key==='enter') sim.pick(game.cursor);
+  if (key==='h') sim.use(0);
+}
+function feedTutorial(point) {
+  if (!point.id && game.tutorial && game.hint.includes(atCell(point))) return sim.swap(...game.hint);
+  return false;
+}
+
+const mobile=false, project="moon-garden";
+const host=typeof dy==='undefined' ? null : dy;
+const canvas=document.getElementById('screen');
+let ctx=canvas.getContext('2d',{alpha:false});
+const images={}, files={"book": "assets/book.png", "bud": "assets/bud.png", "bugs": "assets/bugs.png", "bunny0": "assets/bunny0.png", "bunny1": "assets/bunny1.png", "bunny2": "assets/bunny2.png", "bunny3": "assets/bunny3.png", "bush": "assets/bush.png", "butterfly": "assets/butterfly.png", "carp": "assets/carp.png", "crescent": "assets/crescent.png", "dew": "assets/dew.png", "flower0": "assets/flower0.png", "flower1": "assets/flower1.png", "flower2": "assets/flower2.png", "flower3": "assets/flower3.png", "flower4": "assets/flower4.png", "gate": "assets/gate.jpg", "gold": "assets/gold.png", "ivory": "assets/ivory.png", "lamp": "assets/lamp.png", "lantern": "assets/lantern.png", "mint": "assets/mint.png", "moon": "assets/moon.png", "mushrooms": "assets/mushrooms.png", "pause": "assets/pause.png", "star": "assets/star.png", "title": "assets/title.png", "vine": "assets/vine.png", "wide": "assets/wide.jpg"}, glyphs={"chars": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~·×—…←↑→↓▲▼◆◇○●★☆♪、。《》「」【】一三上下临九了互五交亮休余作依保倍免入兰关内再列初到剥剩加动华去双发叠可同向启周四回围图在墙声失头存完尚层差已庭开弹径得息情戏成或战手才扮择挑换排提摘收放敲整新方明星暂最月期未本札朵标格桂框档樱次歇步殊每沿法洗流消清游滑满火灯炸点牌特玩珠球生用畅痕的盛目相知碎示种秒稍第箭篱紫繁绣继续绽能舞色花芳苏苔菇萤蔓藤蝶行装要角触试详说读败费转轻返还进连选道邻醒重金鉴铃锤闭降除集露青音题风高！％（），／：；？", "widths": {" ": 0.227, "!": 0.37, "\"": 0.574, "#": 0.59, "$": 0.59, "%": 0.963, "&": 0.74, "'": 0.325, "(": 0.378, ")": 0.378, "*": 0.507, "+": 0.59, ",": 0.325, "-": 0.37, ".": 0.325, "/": 0.387, "0": 0.59, "1": 0.59, "2": 0.59, "3": 0.59, "4": 0.59, "5": 0.59, "6": 0.59, "7": 0.59, "8": 0.59, "9": 0.59, ":": 0.325, ";": 0.325, "<": 0.59, "=": 0.59, ">": 0.59, "?": 0.514, "@": 1.007, "A": 0.641, "B": 0.681, "C": 0.656, "D": 0.714, "E": 0.615, "F": 0.585, "G": 0.717, "H": 0.757, "I": 0.33, "J": 0.568, "K": 0.686, "L": 0.578, "M": 0.853, "N": 0.749, "O": 0.77, "P": 0.667, "Q": 0.77, "R": 0.682, "S": 0.624, "T": 0.625, "U": 0.748, "V": 0.619, "W": 0.915, "X": 0.627, "Y": 0.58, "Z": 0.613, "[": 0.378, "\\": 0.387, "]": 0.378, "^": 0.59, "_": 0.567, "`": 0.626, "a": 0.591, "b": 0.644, "c": 0.527, "d": 0.644, "e": 0.581, "f": 0.372, "g": 0.597, "h": 0.64, "i": 0.304, "j": 0.306, "k": 0.604, "l": 0.315, "m": 0.964, "n": 0.641, "o": 0.626, "p": 0.644, "q": 0.644, "r": 0.436, "s": 0.495, "t": 0.421, "u": 0.637, "v": 0.576, "w": 0.863, "x": 0.562, "y": 0.574, "z": 0.511, "{": 0.378, "|": 0.296, "}": 0.378, "~": 0.59, "·": 1.0, "×": 1.0, "—": 0.908, "…": 1.0, "←": 1.0, "↑": 1.0, "→": 1.0, "↓": 1.0, "▲": 1.0, "▼": 1.0, "◆": 1.0, "◇": 1.0, "○": 1.0, "●": 1.0, "★": 1.0, "☆": 1.0, "♪": 1.0, "、": 1.0, "。": 1.0, "《": 1.0, "》": 1.0, "「": 1.0, "」": 1.0, "【": 1.0, "】": 1.0, "一": 1.0, "三": 1.0, "上": 1.0, "下": 1.0, "临": 1.0, "九": 1.0, "了": 1.0, "互": 1.0, "五": 1.0, "交": 1.0, "亮": 1.0, "休": 1.0, "余": 1.0, "作": 1.0, "依": 1.0, "保": 1.0, "倍": 1.0, "免": 1.0, "入": 1.0, "兰": 1.0, "关": 1.0, "内": 1.0, "再": 1.0, "列": 1.0, "初": 1.0, "到": 1.0, "剥": 1.0, "剩": 1.0, "加": 1.0, "动": 1.0, "华": 1.0, "去": 1.0, "双": 1.0, "发": 1.0, "叠": 1.0, "可": 1.0, "同": 1.0, "向": 1.0, "启": 1.0, "周": 1.0, "四": 1.0, "回": 1.0, "围": 1.0, "图": 1.0, "在": 1.0, "墙": 1.0, "声": 1.0, "失": 1.0, "头": 1.0, "存": 1.0, "完": 1.0, "尚": 1.0, "层": 1.0, "差": 1.0, "已": 1.0, "庭": 1.0, "开": 1.0, "弹": 1.0, "径": 1.0, "得": 1.0, "息": 1.0, "情": 1.0, "戏": 1.0, "成": 1.0, "或": 1.0, "战": 1.0, "手": 1.0, "才": 1.0, "扮": 1.0, "择": 1.0, "挑": 1.0, "换": 1.0, "排": 1.0, "提": 1.0, "摘": 1.0, "收": 1.0, "放": 1.0, "敲": 1.0, "整": 1.0, "新": 1.0, "方": 1.0, "明": 1.0, "星": 1.0, "暂": 1.0, "最": 1.0, "月": 1.0, "期": 1.0, "未": 1.0, "本": 1.0, "札": 1.0, "朵": 1.0, "标": 1.0, "格": 1.0, "桂": 1.0, "框": 1.0, "档": 1.0, "樱": 1.0, "次": 1.0, "歇": 1.0, "步": 1.0, "殊": 1.0, "每": 1.0, "沿": 1.0, "法": 1.0, "洗": 1.0, "流": 1.0, "消": 1.0, "清": 1.0, "游": 1.0, "滑": 1.0, "满": 1.0, "火": 1.0, "灯": 1.0, "炸": 1.0, "点": 1.0, "牌": 1.0, "特": 1.0, "玩": 1.0, "珠": 1.0, "球": 1.0, "生": 1.0, "用": 1.0, "畅": 1.0, "痕": 1.0, "的": 1.0, "盛": 1.0, "目": 1.0, "相": 1.0, "知": 1.0, "碎": 1.0, "示": 1.0, "种": 1.0, "秒": 1.0, "稍": 1.0, "第": 1.0, "箭": 1.0, "篱": 1.0, "紫": 1.0, "繁": 1.0, "绣": 1.0, "继": 1.0, "续": 1.0, "绽": 1.0, "能": 1.0, "舞": 1.0, "色": 1.0, "花": 1.0, "芳": 1.0, "苏": 1.0, "苔": 1.0, "菇": 1.0, "萤": 1.0, "蔓": 1.0, "藤": 1.0, "蝶": 1.0, "行": 1.0, "装": 1.0, "要": 1.0, "角": 1.0, "触": 1.0, "试": 1.0, "详": 1.0, "说": 1.0, "读": 1.0, "败": 1.0, "费": 1.0, "转": 1.0, "轻": 1.0, "返": 1.0, "还": 1.0, "进": 1.0, "连": 1.0, "选": 1.0, "道": 1.0, "邻": 1.0, "醒": 1.0, "重": 1.0, "金": 1.0, "鉴": 1.0, "铃": 1.0, "锤": 1.0, "闭": 1.0, "降": 1.0, "除": 1.0, "集": 1.0, "露": 1.0, "青": 1.0, "音": 1.0, "题": 1.0, "风": 1.0, "高": 1.0, "！": 1.0, "％": 1.0, "（": 1.0, "）": 1.0, "，": 1.0, "／": 1.0, "：": 1.0, "；": 1.0, "？": 1.0}};
+const controls=[];
+let ready=false, visible=true, feed=!!(mobile && host && host.enterDetail);
+let viewWidth=0,viewHeight=0,scale=1,originX=0,originY=0,width=0,height=0,world=null;
+let safe=null,frame=null,last=0,press=null,hover='',feedModule=null,sceneTask=null,sceneSerial=0,changeScene=null;
+let started=false,dirty=false,saving=false,loaded=false,reading=false,nextWrite=0;
+// Play bundled 44.1kHz MP3 SFX & BGM without runtime audio synthesis.
+function createSounds(host, cues, bgmClip) {
+  const voices = new Map(), active = [], failed = new Set();
+  let muted = false, bgm = null, bgmWanted = false;
+  function report(clip, error) {
+    if (failed.has(clip)) return;
+    if (error && (error.name === 'NotAllowedError' || error.name === 'AbortError')) return;
+    failed.add(clip);
+    console.warn('音效播放失败', clip, error);
+  }
+  function createAudio(clip, loop) {
+    const native = !!(host && typeof host.createInnerAudioContext === 'function');
+    if (!native && typeof Audio !== 'function') return null;
+    const audio = native ? host.createInnerAudioContext() : new Audio();
+    if (native) {
+      audio.loop = !!loop;
+      if (typeof audio.onError === 'function') audio.onError(function(error) { report(clip, error); });
+    } else {
+      audio.preload = 'auto';
+      audio.loop = !!loop;
+      audio.addEventListener('error', function() { report(clip, audio.error); });
+    }
+    audio.src = 'assets/audio/' + clip + '.mp3';
+    return {audio, native, clip};
+  }
+  function stopVoice(voice) {
+    try {
+      if (voice.native) voice.audio.stop();
+      else voice.audio.pause();
+    } catch (error) { report(voice.clip, error); }
+  }
+  function startBgm() {
+    bgmWanted = true;
+    if (!bgmClip || muted) return;
+    try {
+      if (!bgm) bgm = createAudio(bgmClip, true);
+      if (!bgm) return;
+      bgm.audio.volume = 0.28;
+      const res = bgm.audio.play();
+      if (res && typeof res.catch === 'function') res.catch(e => report(bgmClip, e));
+    } catch (error) { report(bgmClip, error); }
+  }
+  function pauseBgm() {
+    if (!bgm) return;
+    try { bgm.audio.pause(); } catch (error) { report(bgm.clip, error); }
+  }
+  function stop() {
+    while (active.length) stopVoice(active.pop());
+    pauseBgm();
+  }
+  function setMuted(next) {
+    muted = !!next;
+    if (muted) stop();
+    else if (bgmWanted) startBgm();
+  }
+  function isMuted() { return muted; }
+  function play(event, volume = 1, playbackRate = 1) {
+    if (muted) return;
+    const clip = cues[event];
+    if (!clip) return;
+    try {
+      let voice = voices.get(clip);
+      if (!voice) {
+        voice = createAudio(clip, false);
+        if (!voice) return;
+        voices.set(clip, voice);
+      }
+      const idx = active.indexOf(voice);
+      if (idx !== -1) stopVoice(active.splice(idx, 1)[0]);
+      if (active.length === 4) stopVoice(active.shift());
+      const {audio} = voice;
+      audio.volume = Math.min(1, Math.max(0, volume * 0.68));
+      audio.playbackRate = Math.min(2, Math.max(0.5, playbackRate));
+      if (typeof audio.seek === 'function') audio.seek(0);
+      active.push(voice);
+      const result = audio.play();
+      if (result && typeof result.catch === 'function') {
+        result.catch(error => report(clip, error));
+      }
+    } catch (error) { report(clip, error); }
+  }
+  if (host && typeof host.onAudioInterruptionBegin === 'function') host.onAudioInterruptionBegin(stop);
+  if (host && typeof host.onAudioInterruptionEnd === 'function') host.onAudioInterruptionEnd(function() { if (!muted && bgmWanted) startBgm(); });
+  return {play, stop, startBgm, pauseBgm, setMuted, isMuted};
+}
+
+const sounds = createSounds(host, {"start": "garden_start", "select": "petal_select", "swap": "petal_swap", "invalid": "petal_invalid", "match": "bloom_match", "special": "bloom_special", "orchid": "garden_orchid", "victory": "garden_win", "over": "garden_end"}, "garden_bgm");
+
+const playSound=(...args)=>sounds.play(...args);
+let sim=createGame(playSound,markSave), game=sim.state;
+
+function markSave() {dirty=true;flush();}
+async function flush() {
+  if (!dirty || !loaded || saving || Date.now()<nextWrite || !host || !host.saveArchive) return;
+  dirty=false; saving=true; nextWrite=Date.now()+3100;
+  try {
+    const result=await dy.saveArchive(JSON.stringify(game.meta));
+    if (!result || !result.ok) {dirty=true; console.warn('保存失败',result && result.code);}
+  } catch (error) {dirty=true;console.warn('保存失败',error);}
+  finally {saving=false;}
+}
+async function restore() {
+  if (loaded || reading || !host || !host.loadArchive) return;
+  reading=true;
+  try {
+    const result=await dy.loadArchive();
+    if (!result || !result.ok) return;
+    if (result.exist) {
+      const data=JSON.parse(result.archive);
+      if (data.version!==2 && Number.isSafeInteger(data.best)) game.meta.best=Math.max(data.best,game.meta.best);
+      else {
+        const valid=num=>Number.isSafeInteger(num) && num>=0;
+        if (data.version!==2 || !Object.entries(game.meta).every(([key,val])=>Array.isArray(val) ?
+          Array.isArray(data[key]) && data[key].length===val.length && data[key].every(num=>valid(num) && (!['gear','stars'].includes(key) || num<=3)) : valid(data[key]))) return;
+        if (!started) {sim=createGame(playSound,markSave,data);game=sim.state;}
+        else for (const [key,val] of Object.entries(game.meta)) {
+          if (Array.isArray(val)) game.meta[key]=val.map((num,index)=>key==='counts' ? num+data[key][index] : Math.max(num,data[key][index]));
+          else game.meta[key]=key==='coins' ? val+data[key] : Math.max(val,data[key]);
+        }
+      }
+    }
+    loaded=true;flush();
+  } catch (error) {console.warn('读档失败',error);}
+  finally {reading=false;}
+}
+function sprite(name,center,base,span,high,flip=false,opacity=1) {
+  const image=images[name];
+  if (!image) return;
+  high=high || span*image.height/image.width;
+  ctx.save();ctx.globalAlpha*=opacity;
+  ctx.translate(center,base);if (flip) ctx.scale(-1,1);
+  ctx.drawImage(image,-span/2,-high/2,span,high);ctx.restore();
+}
+function backdrop(name) {
+  const image=images[name];
+  const zoom=Math.max(world.width/image.width,world.height/image.height);
+  sprite(name,world.left+world.width/2,world.top+world.height/2,image.width*zoom,image.height*zoom);
+}
+function text(value,center,base,size=18,color='ivory',maxWidth=width) {
+  const string=String(value);
+  let units=0;
+  for (const char of string) units+=glyphs.widths[char] || 1;
+  size=Math.min(size,maxWidth/units);
+  let left=center-units*size/2;
+  const span=size*54/40;
+  for (const char of string) {
+    const index=glyphs.chars.indexOf(char),advance=(glyphs.widths[char] || 1)*size;
+    if (char!==' ' && index>=0) ctx.drawImage(images[color],index%24*54,Math.floor(index/24)*54,54,54,left+advance/2-span/2,base-span/2,span,span);
+    left+=advance;
+  }
+}
+function line(points,color,weight=2) {
+  ctx.beginPath();ctx.moveTo(...points[0]);
+  for (const point of points.slice(1)) ctx.lineTo(...point);
+  ctx.lineWidth=weight;ctx.lineJoin='round';ctx.lineCap='round';ctx.strokeStyle=color;ctx.stroke();
+}
+function circle(center,base,radius,color) {
+  ctx.fillStyle=color;ctx.beginPath();ctx.arc(center,base,radius,0,Math.PI*2);ctx.fill();
+}
+function glow(center,base,radius,ink) {
+  const fill=ctx.createRadialGradient(center,base,0,center,base,radius);
+  fill.addColorStop(0,ink);fill.addColorStop(1,'rgba(255,220,119,0)');circle(center,base,radius,fill);
+}
+function box(left,top,span,high,radius,fill,rim,weight=1.5) {
+  radius=Math.max(0,Math.min(radius,high/2,span/2));
+  const right=left+span,bottom=top+high;
+  ctx.beginPath();ctx.moveTo(left+radius,top);ctx.arcTo(right,top,right,bottom,radius);
+  ctx.arcTo(right,bottom,left,bottom,radius);ctx.arcTo(left,bottom,left,top,radius);ctx.arcTo(left,top,right,top,radius);
+  ctx.closePath();
+  if (fill) {ctx.fillStyle=fill;ctx.fill();}
+  if (rim) {ctx.strokeStyle=rim;ctx.lineWidth=weight;ctx.stroke();}
+}
+function gradient(top,high,...colors) {
+  const fill=ctx.createLinearGradient(0,top,0,top+high);
+  colors.forEach((ink,index)=>fill.addColorStop(index/(colors.length-1),ink));return fill;
+}
+function plaque(center,base,span,high,style='navy',radius=16) {
+  const left=center-span/2,top=base-high/2;
+  const colors={navy:['#264d62','#102d46','#102039'],jade:['#43b4a0','#1d817c','#15505a'],
+    gold:['#ffc65d','#ed8831','#ab4724'],plum:['#825980','#533858','#2c2444'],glass:['#153c53ea','#0b243ae8','#191d34eb']}[style];
+  box(left-2,top-2,span+4,high+7,radius+2,'#10162cc9');
+  box(left,top,span,high,radius,gradient(top,high,...colors),'#f5d697',2);
+  box(left+3,top+3,span-6,high-6,radius-3,null,'#ffffff44',1);
+}
+function meter(center,base,span,high,portion,color='#ffc35a') {
+  box(center-span/2,base-high/2,span,high,high/2,'#081d32','#fff0b088',1);
+  if (portion>0) box(center-span/2+1,base-high/2+1,(span-2)*Math.min(1,portion),high-2,high/2,color);
+}
+function hit(id,center,base,span,high,primary=false) {controls.push({id,center,base,span,high,primary});}
+function button(id,center,base,span,high,label,primary=false,icon='') {
+  hit(id,center,base,span,high,primary);
+  const active=press && press.id===id;
+  if (active) base+=2;
+  plaque(center,base,span,high,primary ? 'gold' : hover===id ? 'jade' : 'navy',Math.min(19,high*.42));
+  const space=icon ? high*.8 : 0;
+  if (icon) sprite(icon,center-span/2+space*.67,base,space*.9);
+  text(label,center+space*.44,base-1,Math.min(high*.47,mobile ? 20 : 25),'ivory',span-space-16);
+}
+function iconButton(id,center,base,span,icon=id) {
+  hit(id,center,base,Math.max(42,span),Math.max(42,span));
+  sprite(icon,center,base+(press && press.id===id ? 2 : 0),span*(hover===id ? 1.08 : 1));
+}
+function modal(title,high=450) {
+  controls.length=0;
+  box(world.left,world.top,world.width,world.height,0,'#05152c99');
+  const center=width/2,base=height/2,span=mobile ? 362 : 540;
+  plaque(center,base,span,high,'navy',28);
+  const top=base-high/2;
+  plaque(center,top+9,span*.68,57,'plum',22);
+  text(title,center,top+7,mobile ? 24 : 29,'gold',span*.61);
+  return {center,base,span,top};
+}
+function draw() {
+  controls.length=0;
+  ctx.setTransform(canvas.width/viewWidth*scale,0,0,canvas.height/viewHeight*scale,canvas.width/viewWidth*originX,canvas.height/viewHeight*originY);
+  renderGame();
+  if (feed) {
+    controls.length=0;
+    button('detail',width/2,height-30,205,50,'进入详情畅玩',true);
+  } else if (game.panel==='pause') {
+    const {center,top}=modal('稍作休息',422);
+    button('close',center,top+89,240,50,'继续游戏',true);
+    button('guide',center,top+155,240,47,'玩法说明');
+    button('audio',center,top+220,240,47,sounds.isMuted() ? '开启声音' : '关闭声音');
+    button('retry',center,top+285,240,47,'重新挑战');
+    button('title',center,top+350,240,47,'返回标题');
+  } else if (game.panel==='guide') {
+    const {center,top,span}=modal('玩法说明',450);
+    instructions.forEach((label,index)=>text(label,center,top+80+index*46,mobile ? 16 : 21,index%2 ? 'mint' : 'ivory',span-30));
+    button('close',center,top+395,205,48,'知道了',true);
+  } else if (game.panel) renderPanel();
+  else if (game.mode!=='play') renderResult();
+}
+function resize(event) {
+  viewWidth=event && event.windowWidth || window.innerWidth || canvas.width;
+  viewHeight=event && event.windowHeight || window.innerHeight || canvas.height;
+  const ratio=Math.min(2,window.devicePixelRatio || 1);
+  canvas.width=Math.round(viewWidth*ratio);canvas.height=Math.round(viewHeight*ratio);
+  const area=safe && (safe.safeArea || safe);
+  let top=area && area.top || 0,bottom=area && area.bottom || viewHeight;
+  let left=area && area.left || 0,right=area && area.right || viewWidth;
+  if (host && !area) {
+    top=viewHeight*(mobile ? .13 : .09);
+    bottom=viewHeight*(mobile ? feed ? .75 : .93 : .99);
+    left=viewWidth*(mobile ? feed ? .16 : .045 : .015);right=viewWidth-left;
+  }
+  for (const rect of safe && safe.avoidAreas || []) {
+    const start=rect.top ?? rect.y, end=rect.bottom ?? start+rect.height;
+    if (end<viewHeight*.26) top=Math.max(top,end);
+    else if (start>viewHeight*.74) bottom=Math.min(bottom,start);
+    else if (mobile) {
+      const edge=rect.left ?? rect.x;
+      if (edge>viewWidth*.72) right=Math.min(right,edge);
+      else if (edge<viewWidth*.18) left=Math.max(left,rect.right ?? edge+rect.width);
+    }
+  }
+  scale=Math.max(.1,Math.min((right-left)/(mobile ? 390 : 1160),(bottom-top)/(mobile ? 636 : 650)));
+  width=mobile ? 390 : Math.max(1160,Math.min(1420,(right-left)/scale));
+  height=mobile ? Math.max(636,Math.min(905,(bottom-top)/scale)) : 650;
+  originX=(right+left-width*scale)/2;originY=(top+bottom-height*scale)/2;
+  world={left:-originX/scale,top:-originY/scale,width:viewWidth/scale,height:viewHeight/scale};
+  if (ready) draw();
+}
+function point(event) {
+  const bounds=canvas.getBoundingClientRect();
+  const horizontal=(event.clientX-bounds.left-originX)/scale,vertical=(event.clientY-bounds.top-originY)/scale;
+  const target=controls.find(item=>Math.abs(horizontal-item.center)<=item.span/2 && Math.abs(vertical-item.base)<=item.high/2);
+  return {horizontal,vertical,id:target ? target.id : '',pointer:event.pointerId};
+}
+function interact() {
+  if (!started) {started=true;sounds.startBgm();}
+}
+function action(id) {
+  if (id==='audio') sounds.setMuted(!sounds.isMuted());
+  else if (id==='close') game.panel='';
+  else if (['pause','book','guide','title'].includes(id)) game.panel=id;
+  else handleAction(id);
+  draw();
+}
+function clearInput() {press=null;hover='';endInput();}
+function down(event) {
+  if (press || !visible || !ready) return;
+  interact();press=point(event);
+  if (feed) return;
+  if (!press.id && game.mode==='play' && !game.panel) beginInput(press);
+}
+function move(event) {
+  if (feed || !ready) return;
+  const current=point(event);hover=current.id;
+  if (press && current.pointer===press.pointer && !press.id && !game.panel && game.mode==='play') dragInput(press,current);
+}
+function up(event) {
+  if (!press || event.pointerId!==press.pointer) return;
+  const origin=press,current=point(event);press=null;
+  if (event.type==='pointercancel') {endInput();return;}
+  if (feed) {
+    current.distance=Math.hypot(current.horizontal-origin.horizontal,current.vertical-origin.vertical);
+    if (feedModule) Promise.resolve(feedModule.tap(host,current,feedTutorial)).catch(()=>{});
+  } else if (origin.id && origin.id===current.id) action(origin.id);
+  else if (!origin.id) endInput(origin,current);
+}
+function schedule() {
+  if (visible && ready && frame===null) frame=requestAnimationFrame(tick);
+}
+function tick(now) {
+  frame=null;
+  let remaining=last ? Math.min(.12,(now-last)/1000) : 0;last=now;
+  while (remaining>0) {const delta=Math.min(1/60,remaining);sim.step(delta);remaining-=delta;}
+  draw();if (dirty) flush();schedule();
+}
+function lifecycle(event) {
+  visible=event.visible!==false && event.type!=='hide';
+  if (visible && changeScene && 'scene' in event) sceneTask=changeScene(event.scene);
+  last=0;
+  if (visible) {restore();schedule();if (started) sounds.startBgm();}
+  else {
+    if (frame!==null) cancelAnimationFrame(frame);
+    frame=null;clearInput();sounds.stop();flush();
+  }
+}
+async function init() {
+  resize();
+  
+  if (host && host.watchSafeArea) dy.watchSafeArea(snapshot=>{safe=snapshot;resize();});
+  if (host && host.onLifecycleChange) dy.onLifecycleChange(lifecycle);
+  if (host && host.onWindowResize) host.onWindowResize(resize);
+  else window.addEventListener('resize',resize);
+  restore();
+  await Promise.all(Object.entries(files).map(([name,path])=>new Promise((resolve,reject)=>{
+    const image=new Image();image.onload=()=>{images[name]=image;resolve();};image.onerror=()=>reject(new Error(path));image.src=path;
+  })));
+  if (sceneTask) await sceneTask;
+  canvas.addEventListener('pointerdown',down);canvas.addEventListener('pointermove',move);
+  canvas.addEventListener('pointerup',up);canvas.addEventListener('pointercancel',up);window.addEventListener('pointerup',up);
+  window.addEventListener('blur',clearInput);
+  document.addEventListener('visibilitychange',()=>lifecycle({visible:!document.hidden}));
+  window.addEventListener('keydown',event=>{
+  if (!ready || !visible || event.altKey || event.ctrlKey || event.metaKey) return;
+  const key=event.key.toLowerCase();
+  if ([' ','enter','arrowup','arrowdown','arrowleft','arrowright'].includes(key)) event.preventDefault();
+  if (event.repeat && !key.startsWith('arrow')) return;
+  interact();
+  if (key==='escape' || key==='p') action(game.panel ? 'close' : 'pause');
+  else if (game.panel || game.mode!=='play') {
+    if (key==='enter' || key===' ') {
+      const primary=controls.find(item=>item.primary);
+      if (primary) action(primary.id);
+    }
+  } else keyInput(key,true);
+});
+window.addEventListener('keyup',event=>keyInput(event.key.toLowerCase(),false));
+
+  ready=true;resize();schedule();
+}
+async function boot() {
+  if (host && typeof dy.deferFeedReady==='function') {
+    const reportReady=dy.deferFeedReady();
+    await init();
+    reportReady();
+  } else await init();
+}
+boot();
+
+</script></body></html>

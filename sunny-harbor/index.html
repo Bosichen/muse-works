@@ -1,0 +1,808 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="openplay-orientation" content="landscape"><title>晴海渔歌</title>
+<style>html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden;touch-action:none;user-select:none;background:#102842}canvas{display:block}</style></head>
+<body><canvas id="screen" width="1280" height="720" aria-label="晴海渔歌"></canvas>
+<script>
+const species=['小丑鱼','青花鲭','金锦鲤','刺河豚','灯笼鱼','珍珠蚌','银带鱼','沉船箱','绿海龟','星潮鲤王'];
+const waters=[
+  ['晴沙浅湾',[[0,3],[1,2]],[0,1,2,3,8],0],
+  ['暮霞珊礁',[[4,2],[5,1]],[0,3,4,5,8],.048],
+  ['星潮龙宫',[[6,2],[7,1]],[1,2,4,6,7],.088]
+];
+const gear=['铅坠','渔线','香饵'];
+const prices=[30,65,105];
+const value=[30,45,90,55,80,125,105,160,75,600];
+const depths=[.16,.38,.32,.53,.51,.69,.47,.72,.63,.54];
+const limit=(number,low,high)=>Math.max(low,Math.min(high,number));
+
+function createGame(sound,save,data={}) {
+  const meta={version:2,stars:[0,0,0],gear:[0,0,0],coins:0,book:Array(10).fill(0),best:0,...data};
+  const state={time:0,meta};
+  const capacity=()=>3+Math.min(2,meta.gear[1]);
+  const maxDepth=()=>.79+.07*meta.gear[0];
+  const complete=()=>state.orders.every(([kind,count])=>state.landed[kind]>=count);
+  function notify(text) {state.notice=1.65;state.message=text;}
+  function spawn(kind,position,depth) {
+    const direction=Math.random()<.5 ? -1 : 1;
+    const size=70+Math.floor(Math.random()*61);
+    const fish={kind,pos:position ?? (direction>0 ? -.05 : 1.05),depth:depth ?? depths[kind]+(Math.random()-.5)*.12,
+      speed:direction*(kind===5 || kind===7 ? .022 : .048+Math.random()*.048),phase:Math.random()*6.28,size};
+    state.fish.push(fish);
+    return fish;
+  }
+  function stock() {
+    const pool=waters[state.zone][2];
+    for (let row=0;row<5;row++) {
+      const kind=pool[row];
+      const count=state.orders.some(order=>order[0]===kind) ? 4 : 2;
+      for (let column=0;column<count;column++) {
+        const pos=(.11+column/count+row*.157)%1;
+        spawn(kind,pos,depths[kind]+(column%2 ? .045 : -.046));
+      }
+    }
+    if (!state.zone) {
+      state.guide=spawn(0,.56,.13); state.guide.speed=0; state.guide.size=95;
+      state.fish.find(fish=>fish.kind===2).depth=.23;
+    }
+    for (let index=0;index<state.zone+1;index++) {
+      state.jellies.push({pos:index%2 ? .81 : .14+index*.2,depth:.76-index*.165,speed:index%2 ? -.055 : .043,warning:.75});
+    }
+  }
+  function start(zone=state.zone,endless=false) {
+    Object.assign(state,{mode:'play',panel:'',zone,endless,orders:waters[zone][1],casts:6,hp:4,score:0,stars:0,
+      earned:0,landed:Array(10).fill(0),combo:0,window:0,fish:[],jellies:[],cargo:[],guide:null,first:true,
+      hook:'idle',pos:.56,depth:0,target:null,hold:false,left:false,right:false,notice:0,invulnerable:0,
+      boss:0,duel:null,flash:0,effects:[],message:'',lastHaul:0});
+    stock();
+  }
+  function buy(index) {
+    const cost=prices[meta.gear[index]];
+    if (!cost || meta.coins<cost || state.hook!=='idle') return false;
+    meta.coins-=cost; meta.gear[index]++; sound('upgrade'); save(meta); return true;
+  }
+  function press() {
+    if (state.mode!=='play' || state.panel) return;
+    state.hold=true;
+    if (state.hook!=='idle') return;
+    if (!state.endless) state.casts--;
+    state.hook='drop'; state.notice=0; state.lastHaul=0; sound('cast');
+  }
+  function release() {state.hold=false;state.target=null;}
+  function finish(won) {
+    state.mode=won ? 'won' : 'over'; state.hook='idle'; state.depth=0; release();
+    state.duel=null;state.cargo=[];
+    if (won) {
+      const base=[210,285,950][state.zone];
+      state.stars=1+Number(state.score>=base*1.3)+Number(state.score>=base*1.85);
+      meta.stars[state.zone]=Math.max(state.stars,meta.stars[state.zone]);
+      meta.coins+=20*state.stars; sound('victory');
+    } else {
+      meta.coins-=Math.min(meta.coins,Math.floor(state.earned/2)); sound('hazard');
+    }
+    meta.best=Math.max(meta.best,state.score);save(meta);
+  }
+  function award(fish) {
+    const points=Math.round(value[fish.kind]*fish.size/100*(1+.12*Math.min(10,state.combo-1)));
+    const gold=Math.round((6+fish.kind*1.5)*(fish.perfect ? 2 : 1)*(1+meta.gear[2]*.28));
+    state.landed[fish.kind]++; state.score+=points; state.earned+=gold; meta.coins+=gold;
+    meta.book[fish.kind]=Math.max(meta.book[fish.kind],Math.round(fish.size*(fish.kind===9 ? 2 : .23+fish.kind*.05)));
+    meta.best=Math.max(meta.best,state.score);
+  }
+  function duel(fish) {
+    const stage=state.boss;
+    state.duel={fish,tension:.46,center:.5,width:(stage ? .21-stage*.036 : .22)+meta.gear[1]*.023,
+      phase:Math.random()*6.28,age:0,good:0,danger:0,duration:stage ? 2.6+stage*.4 : 1.8};
+    state.hook='reel';state.hold=false;state.notice=0; sound('bite');
+  }
+  function land() {
+    state.depth=0;state.hook='idle';release();
+    state.lastHaul=state.cargo.length;
+    if (state.lastHaul) {
+      const before=state.earned;
+      state.cargo.forEach(award);
+      state.window=8;
+      notify((state.cargo.length===capacity() ? '满舱！' : '上岸 ')+state.cargo.length+' 尾  +'+(state.earned-before)+' 金币');
+      sound(state.cargo.length>=3 ? 'rare' : 'catch');state.flash=.5;
+    } else {state.combo=0;state.window=0;notify('空竿了，试试左右移动');}
+    state.cargo=[];
+    if (!state.endless && complete()) {
+      if (state.zone<2) return finish(true);
+      state.boss=1;state.depth=.5;state.pos=.5;sound('rare');
+      duel({kind:9,size:130,pos:.5,depth:.5});
+    } else if (!state.endless && !state.casts) return finish(false);
+    save(meta);
+  }
+  function add(fish) {
+    state.cargo.push(fish); state.combo++; state.window=8;
+    state.effects.push({pos:state.pos,depth:state.depth,age:0,kind:fish.kind});
+    sound('bite',.85,1+state.cargo.length*.12);
+    if (state.cargo.length>=capacity()) state.hook='rise';
+  }
+  function reel(delta) {
+    const fight=state.duel, stage=state.boss;
+    fight.age+=delta;
+    const wave=Math.sin(fight.age*(1.8+.55*stage)+fight.phase);
+    fight.center=.5+wave*(stage>=2 ? .18 : .12);
+    const surge=stage===3 && Math.sin(fight.age*5.6)> .42;
+    fight.surge=surge;
+    fight.tension=limit(fight.tension+delta*((state.hold ? .58 : -.39)*(surge ? 1.85 : 1)+wave*.042*stage),0,1);
+    if (Math.abs(fight.tension-fight.center)<=fight.width) fight.good+=delta;
+    fight.danger=(fight.tension<.015 || fight.tension>.985) ? fight.danger+delta : 0;
+    const ratio=fight.good/fight.duration;
+    if (fight.age<fight.duration && fight.danger<.48) return;
+    const success=ratio>=.36 && fight.danger<.48;
+    fight.fish.perfect=ratio>=.52;
+    if (stage) {
+      if (success) {
+        sound('rare');state.flash=.45;
+        if (stage===3) {state.combo++;award(fight.fish);return finish(true);}
+        state.boss++;
+      } else {
+        sound('hazard'); if (--state.hp<=0) return finish(false);
+      }
+      duel(fight.fish);notify(success ? '突破！进入第 '+state.boss+' 阶段' : '断线！再战本阶段');
+    } else {
+      state.duel=null;state.hook='rise';
+      if (success) {add(fight.fish);notify(fight.fish.perfect ? '完美收线 · 双倍金币' : '收线成功');}
+      else {notify('大鱼逃走了');sound('hazard');}
+    }
+  }
+  function collect(fish) {
+    state.fish.splice(state.fish.indexOf(fish),1);
+    if (fish===state.guide) state.guide=null;
+    const rare=Math.random()<meta.gear[2]*.075 && !state.orders.some(order=>order[0]===fish.kind);
+    spawn(rare ? waters[state.zone][2][state.zone ? 3 : 2] : fish.kind);
+    if ((fish.kind===5 || fish.kind===7 || fish.size>125 || (fish.kind===2 && fish.size>105)) && !state.first) duel(fish);
+    else add(fish);
+    state.first=false;
+  }
+  function step(delta) {
+    state.time+=delta;
+    if (state.panel || state.mode!=='play') return;
+    state.notice=Math.max(0,state.notice-delta);state.flash=Math.max(0,state.flash-delta);
+    state.invulnerable=Math.max(0,state.invulnerable-delta);
+    state.effects=state.effects.filter(effect=>(effect.age+=delta)<.68);
+    if (state.window>0 && !state.cargo.length && (state.window-=delta)<=0) state.combo=0;
+    for (const fish of state.fish) {
+      fish.pos+=fish.speed*delta;
+      if (fish.pos>1.07 || fish.pos<-.07) {fish.pos=limit(fish.pos,-.07,1.07);fish.speed*=-1;}
+      if (fish===state.guide) fish.pos=state.pos;
+    }
+    for (const jelly of state.jellies) {
+      jelly.warning-=delta;
+      if (jelly.warning<=0) jelly.pos+=jelly.speed*delta;
+      if (jelly.pos>.94 || jelly.pos<.06) {jelly.speed*=-1;jelly.warning=.75;jelly.pos=limit(jelly.pos,.06,.94);}
+    }
+    if (state.hook==='reel') return reel(delta);
+    const movement=(Number(state.right)-Number(state.left))*.53;
+    const current=waters[state.zone][3]*Math.sin(state.time*1.65)*state.depth;
+    state.pos=limit(state.pos+delta*(movement+current)+limit((state.target ?? state.pos)-state.pos,-delta*1.4,delta*1.4),.055,.945);
+    if (state.hook==='idle') return;
+    if (state.hook==='drop') {
+      state.depth+=delta*(.34+.055*meta.gear[0]);
+      if (state.guide && state.depth>=.105) collect(state.guide);
+      if (state.depth>=maxDepth() || (!state.hold && state.depth>=.12)) state.hook='rise';
+    } else if ((state.depth-=delta*.49)<=0) return land();
+    if (state.invulnerable<=0) for (const jelly of state.jellies) {
+      if (jelly.warning<=0 && Math.abs(jelly.pos-state.pos)<.04 && Math.abs(jelly.depth-state.depth)<.055) {
+        state.cargo.splice(0,Math.ceil(state.cargo.length/2));state.combo=state.cargo.length;state.invulnerable=1.1;
+        sound('hazard');notify('水母！鱼舱损失一半');
+        if (--state.hp<=0) return finish(false);
+        break;
+      }
+    }
+    if (!state.guide && state.cargo.length<capacity()) for (const fish of state.fish) {
+      const needed=state.orders.some(([kind,count])=>fish.kind===kind && state.landed[kind]<count);
+      const radius=needed ? (state.zone===0 ? .075 : .059) : .042;
+      if (Math.abs(fish.pos-state.pos)<radius && Math.abs(fish.depth-state.depth)<.047) {collect(fish);break;}
+    }
+  }
+  const next=meta.stars.findIndex(stars=>!stars);
+  start(next<0 ? 2 : next);
+  return {state,step,start,press,release,buy,capacity,maxDepth,complete};
+}
+
+const instructions=['按住水面或空格下钩，松开自动收线','左右拖动或用方向键移动，触鱼入舱','上岸才交付订单，满舱自动上浮','水母扣一颗心并损失半舱鱼获','大鱼咬钩后点按，将指针保持在绿色内','完成龙宫订单，连续突破鲤王三阶段'];
+function waterArea() {
+  const waterline=mobile ? Math.max(236,height*.35) : 219;
+  const length=height-waterline-(mobile ? 91 : 86);
+  const edge=mobile ? 29 : 77;
+  return {waterline,length,edge,track:width-2*edge};
+}
+function fishArt(kind,center,base,span,flip=false,opacity=1) {
+  const tall=kind===5 || kind===7 ? span*.88 : undefined;
+  sprite('fish'+kind,center,base,span,tall,flip,opacity);
+}
+function harborScene() {
+  const {waterline,length,edge,track}=waterArea(),wave=game.time;
+  const background=mobile ? 'tall' : 'wide';
+  const skyHeight=waterline-world.top+2,seaHeight=world.top+world.height-waterline;
+  const middle=world.left+world.width/2;
+  sprite('sky_'+background,middle,world.top+skyHeight/2,world.width,skyHeight);
+  sprite('sea_'+background,middle,waterline+seaHeight/2,world.width,seaHeight);
+  if (game.zone) {
+    box(world.left,world.top,world.width,skyHeight,0,game.zone===1 ? gradient(world.top,skyHeight,'#81396bdf','#ff80528c','#ffca6f33') : gradient(world.top,skyHeight,'#121544f5','#322960b8','#52296766'));
+    box(world.left,waterline,world.width,seaHeight,0,game.zone===1 ? '#7e325c33' : '#180e5985');
+    if (game.zone===2) for (let index=0;index<48;index++) {
+      circle(world.left+world.width*(index*.371%1),world.top+skyHeight*.61*(index*.618%1),1+Math.sin(index+wave), '#fff6c5');
+    }
+  }
+  for (let index=0;index<3;index++) {
+    const across=world.left+((wave*14+index*world.width*.31)%(world.width+100))-40;
+    sprite('gull',across,waterline-93-index*17+Math.sin(wave*2+index)*8,(mobile ? 34 : 48)-index*7);
+  }
+  for (let index=0;index<38;index++) {
+    const across=world.left+(index*.719%1)*world.width,base=waterline+((index*.331-wave*.043%1+1)%1)*seaHeight;
+    const radius=1.3+(index%5)*.48;
+    box(across,base,radius*2,radius*2,radius,null,'#c7ffff77',1);
+  }
+  for (let index=0;index<40;index++) {
+    const across=world.left+((index*.618+wave*.025)%1)*world.width;
+    const base=waterline+(index%4)*3+Math.sin(wave*3+index)*2;
+    line([[across,base],[across+7+index%13,base]],'#fffacc99',1.7);
+  }
+  const boatSpan=mobile ? 181 : 252;
+  const hookAcross=edge+game.pos*track;
+  const boatCenter=limit(hookAcross-boatSpan*.31,boatSpan*.48,width-boatSpan*.48);
+  const bob=2.4*Math.sin(wave*2.2);
+  const hookBase=waterline+game.depth*length+12;
+  const rod=[boatCenter+boatSpan*.318,waterline-boatSpan*.525+bob+8];
+  if (game.panel!=='title') {
+    line([rod,[hookAcross,waterline],[hookAcross,hookBase]],'#15395ca8',3.1);
+    line([rod,[hookAcross,waterline],[hookAcross,hookBase]],'#fff4ce',1.5);
+    sprite('boat',boatCenter,waterline-boatSpan*.266+8+bob,boatSpan);
+    if (game.meta.book.filter(Boolean).length>=5) sprite('star',boatCenter+boatSpan*.409,waterline-boatSpan*.297+bob,boatSpan*.092);
+  }
+  for (const fish of game.fish) {
+    if (game.boss && Math.abs(fish.pos-.5)<.22) continue;
+    const across=edge+fish.pos*track,base=waterline+fish.depth*length+12+Math.sin(wave*3+fish.phase)*3;
+    const span=(mobile ? 42 : 69)*(.72+fish.size*.0027)*(fish.kind===6 ? 1.19 : 1);
+    if (fish.kind===2 || fish===game.guide || fish.kind===7) glow(across,base,span*.95,'#ffe669bf');
+    fishArt(fish.kind,across,base,span,fish.speed>0,game.boss ? .44 : 1);
+  }
+  for (const jelly of game.boss ? [] : game.jellies) {
+    const across=edge+jelly.pos*track,base=waterline+jelly.depth*length+12;
+    glow(across,base,42,'#ff6ac688');
+    sprite('jelly',across,base,mobile ? 38 : 52,undefined,false,jelly.warning>0 ? .45 : 1);
+    if (jelly.warning>0 || Math.abs(jelly.pos-game.pos)<.08) text('!',across,base-27,25,'gold');
+  }
+  if (game.panel==='title') return;
+  if (game.duel) {
+    const span=game.boss ? mobile ? 176 : 266 : mobile ? 83 : 132;
+    glow(hookAcross,hookBase,span*.9,'#fff39d88');
+    fishArt(game.duel.fish.kind,hookAcross+Math.sin(wave*10)*8,hookBase,span);
+  } else {
+    if (game.hook!=='idle') {
+      glow(hookAcross,hookBase,43,'#ffef8a8f');
+      for (let index=0;index<game.cargo.length;index++) {
+        fishArt(game.cargo[index].kind,hookAcross+(index%2 ? -19 : 19),hookBase-18-index*16,31,index%2===0);
+      }
+    }
+    sprite('float',hookAcross,hookBase,mobile ? 20 : 25);
+  }
+  for (const effect of game.effects) {
+    const across=edge+effect.pos*track,base=waterline+effect.depth*length-effect.age*80;
+    text('+'+species[effect.kind],across,base,18,'gold');
+    for (let index=0;index<5;index++) sprite('star',across+Math.sin(index*1.25)*effect.age*96,base+Math.cos(index*1.25)*effect.age*96,14,undefined,false,1-effect.age/.68);
+  }
+}
+function orders(center,base,span) {
+  plaque(center,base,span, mobile ? 47 : 62,'glass');
+  if (game.endless) {text('无尽星潮  ·  '+game.score+' 分',center,base,22,'gold');return;}
+  if (game.boss) {text('星潮鲤王  ·  第 '+game.boss+' / 3 阶段',center,base,22,'gold');return;}
+  sprite('scroll',center-span*.411,base,mobile ? 30 : 45);
+  game.orders.forEach(([kind,count],index)=>{
+    const across=center+span*(index*.32-.25);
+    fishArt(kind,across,base,mobile ? 32 : 51);
+    text(Math.min(count,game.landed[kind])+'/'+count,across+span*.155,base,mobile ? 18 : 23,game.landed[kind]>=count ? 'mint' : 'ivory');
+  });
+  text('余'+game.casts+'竿',center+span*.364,base,mobile ? 17 : 23,'gold');
+}
+function hud() {
+  const center=width/2, {waterline,length}=waterArea();
+  if (mobile) {
+    sprite('title',center,34,184);
+    iconButton('book',36,35,43);iconButton('pause',354,35,42);
+    orders(center,94,354);
+    for (let index=0;index<4;index++) sprite('heart',28+index*23,140,21,undefined,false,index<game.hp ? 1 : .27);
+    text(game.endless ? '无尽星潮' : waters[game.zone][0],center,139,18,'gold');
+    sprite('coin',302,140,23);text(game.meta.coins,342,140,18,'gold',49);
+  } else {
+    sprite('title',154,52,253);
+    orders(center,48,438);
+    iconButton('book',width-113,46,55);iconButton('pause',width-44,46,53);
+    plaque(width-253,46,191,51,'navy');
+    for (let index=0;index<4;index++) sprite('heart',width-322+index*25,46,23,undefined,false,index<game.hp ? 1 : .26);
+    sprite('coin',width-211,46,25);text(game.meta.coins,width-184,46,18,'gold',32);
+    text('海域 '+(game.zone+1)+'  ·  '+waters[game.zone][0],154,109,21,'gold');
+  }
+  const gauge=mobile ? 15 : 36;
+  box(gauge-5,waterline+15,10,length-19,5,'#07284491','#ffe7ac99');
+  for (let index=0;index<10;index++) {
+    const base=waterline+18+index*(length-29)/9;
+    line([[gauge-3,base],[gauge+(index%3===0 ? 11 : 3),base]],'#ffffffa8',1.5);
+  }
+  circle(gauge,waterline+17+game.depth*(length-21),6,'#ffd070');
+  const bottom=height-(feed ? 89 : 45);
+  const across=mobile ? 90 : 165;
+  plaque(across,bottom,mobile ? 159 : 273,mobile ? 56 : 68,'glass');
+    text('鱼舱 '+game.cargo.length+'/'+sim.capacity(),across-(mobile ? 35 : 62),bottom-9,mobile ? 15 : 22,'gold');
+  text(['浅','中','深'][Math.min(2,Math.floor(game.depth*3))]+'水 '+Math.round(game.depth*100)+'米',across+(mobile ? 39 : 57),bottom-9,mobile ? 14 : 20,'ivory');
+  for (let index=0;index<sim.capacity();index++) {
+    const spot=across+(index-(sim.capacity()-1)/2)*(mobile ? 24 : 40);
+    if (game.cargo[index]) fishArt(game.cargo[index].kind,spot,bottom+11,mobile ? 23 : 32);
+    else circle(spot,bottom+11,4,'#7fb1bd');
+  }
+  if (game.hook==='reel') {
+    const fight=game.duel,span=mobile ? 306 : 490;
+    const base=bottom-92;
+    plaque(center,base,span+34,100,'navy');
+    text(fight.surge ? '冲刺！快速点按稳住' : '点按收线 · 保持在绿色内',center,base-27,mobile ? 17 : 21,'gold');
+    box(center-span/2,base-4,span,16,8,'#a84453');
+    box(center+(fight.center-fight.width-.5)*span,base-4,fight.width*2*span,16,7,'#51dca2');
+    box(center+(fight.tension-.5)*span-4,base-11,8,30,4,'#fff5cc','#39233b');
+    meter(center,base+30,span,6,fight.age/fight.duration);
+  }
+  const idle=game.hook==='idle';
+  const label=idle ? (feed ? '点按试钓' : '按住下钩') : game.hook==='drop' ? '松开收线' : game.hook==='reel' ? '点按稳线' : '正在上浮';
+  const actionCenter=mobile ? 253 : center;
+  plaque(actionCenter,bottom,mobile ? 147 : 255,mobile ? 56 : 65,'gold',24);
+  text(label,actionCenter,bottom-1,mobile ? 21 : 26);
+  if (!feed) iconButton('shop',mobile ? 358 : width-74,bottom,mobile ? 38 : 53,'gear1');
+  if (!mobile) text('渔获 '+game.score+' 分',width-224,bottom,23,'gold');
+  if (!game.duel && !feed) {
+    const info=game.notice ? game.message : game.combo ? '连钓 ×'+game.combo+'    '+game.score+' 分' : mobile ? '左右拖动控钩 · 避开水母' : '左右移动  ·  按住空格下钩，松开收线';
+    text(info,center,bottom-(mobile ? 55 : 61),mobile ? 17 : 21,game.notice || game.combo ? 'gold' : 'ivory',width-40);
+    if (game.window>0) meter(center,bottom-40,143,5,game.window/8);
+  }
+  if (game.duel && game.notice) text(game.message,center,waterline+40,21,'gold');
+}
+function renderGame() {harborScene();if (game.panel!=='title') hud();}
+function renderPanel() {
+  const middle=width/2;
+  if (game.panel==='title') {
+    controls.length=0;
+    sprite('boat',mobile ? middle : width*.666,waterArea().waterline-(mobile ? 55 : 83),mobile ? 239 : 351);
+    sprite('title',mobile ? middle : width*.266,mobile ? 59 : 94,mobile ? 303 : 474);
+    glow(middle,height*.62,165,'#ffe884aa');fishArt(9,middle,height*.62,mobile ? 196 : 278);
+    button('close',middle,height*.85,235,59,'继续出海',true);return;
+  }
+  if (game.panel==='shop') {
+    const {center,top,span}=modal('船坞改装',493);
+    text('可用金币  '+game.meta.coins,center,top+69,21,'gold');
+    gear.forEach((name,index)=>{
+      const base=top+133+index*96,level=game.meta.gear[index];
+      sprite('gear'+index,center-span*.37,base,39);
+      text(name+'  '+level+'/3',center-span*.105,base-13,20,'gold');
+      text(['深度与沉速','舱容与甜区','珍稀率与金币'][index],center-span*.105,base+16,15,'mint');
+      button('buy'+index,center+span*.282,base,span*.279,45,level===3 ? '已满级' : prices[level]+' 金',false);
+    });
+    text('升级永久保留，靠岸后可改装',center,top+382,16);
+    button('close',center,top+438,203,48,'返回',true);return;
+  }
+  const {center,top,span}=modal('海洋图鉴',553);
+  const count=game.meta.book.filter(Boolean).length;
+  text('收集 '+count+'/10   ·   最佳 '+game.meta.best+' 分',center,top+70,20,'gold');
+  game.meta.book.forEach((size,index)=>{
+    const across=center+(index%2 ? 1 : -1)*span*.229,base=top+122+Math.floor(index/2)*62;
+    fishArt(index,across-span*.13,base,43,false,size ? 1 : .47);
+    text(species[index],across+23,base-10,16);text(size ? size+' 厘米' : '未发现',across+23,base+11,14,'mint');
+  });
+  text('航海星级  '+game.meta.stars.join('  /  ')+'    '+(count>=10 ? '深海传奇' : count>=8 ? '寻宝大师' : count>=5 ? '金帆船长' : '见习船长'),center,top+437,17,'gold',span-24);
+  button('close',center,top+499,195,47,'返回',true);
+}
+function renderResult() {
+  const won=game.mode==='won';
+  const {center,top,span}=modal(won ? game.zone===2 ? '鲤王归舱' : '订单完成' : '返航休整',496);
+  if (won) for (let index=0;index<3;index++) sprite('star',center+(index-1)*64,top+87,48,undefined,false,index<game.stars ? 1 : .25);
+  else {
+    const missing=game.orders.filter(([kind,count])=>game.landed[kind]<count).map(([kind,count])=>species[kind]+'×'+(count-game.landed[kind])).join('  ');
+    text(game.boss ? '鲤王挑战未完成' : game.endless ? '无尽星潮 · 体力耗尽' : '还差 '+missing,center,top+87,19,'gold',span-26);
+  }
+  text('上岸 '+game.landed.reduce((sum,num)=>sum+num,0)+' 尾  ·  '+game.score+' 分',center,top+149,21);
+  text('现有金币 '+game.meta.coins+(won ? '  ·  奖励 +'+game.stars*20 : '  ·  本海域收益减半'),center,top+192,18,'gold',span-21);
+  button(won ? 'next' : 'retry',center,top+258,241,54,won ? game.zone===2 ? '无尽星潮' : '前往下一海域' : '重试本海域',true);
+  button('shop',center,top+327,230,46,'改装装备');
+  button('book',center,top+389,230,46,'海洋图鉴');
+  button('home',center,top+449,193,39,'重返浅湾');
+}
+function handleAction(id) {
+  if (id==='retry') sim.start(game.zone,game.endless);
+  if (id==='home') sim.start(0);
+  if (id==='next') sim.start(Math.min(2,game.zone+1),game.zone===2);
+  if (id==='shop') game.panel='shop';
+  if (id.startsWith('buy')) sim.buy(+id.slice(3));
+}
+function beginInput() {sim.press();}
+function dragInput(origin,current) {
+  const {track}=waterArea();
+  if (origin.pos===undefined) origin.pos=game.pos;
+  game.target=origin.pos+(current.horizontal-origin.horizontal)/track;
+}
+function endInput() {sim.release();game.left=false;game.right=false;}
+function keyInput(key,down) {
+  if (key==='arrowleft' || key==='a') game.left=down;
+  if (key==='arrowright' || key==='d') game.right=down;
+  if (key===' ') down ? sim.press() : sim.release();
+}
+function feedTutorial(point) {
+  if (!point.id && game.first && game.hook==='idle') {sim.press();sim.release();return true;}
+  return false;
+}
+
+const mobile=false, project="sunny-harbor";
+const host=typeof dy==='undefined' ? null : dy;
+const canvas=document.getElementById('screen');
+let ctx=canvas.getContext('2d',{alpha:false});
+const images={}, files={"audio": "assets/audio.png", "boat": "assets/boat.png", "book": "assets/book.png", "coin": "assets/coin.png", "fish0": "assets/fish0.png", "fish1": "assets/fish1.png", "fish2": "assets/fish2.png", "fish3": "assets/fish3.png", "fish4": "assets/fish4.png", "fish5": "assets/fish5.png", "fish6": "assets/fish6.png", "fish7": "assets/fish7.png", "fish8": "assets/fish8.png", "fish9": "assets/fish9.png", "float": "assets/float.png", "gear0": "assets/gear0.png", "gear1": "assets/gear1.png", "gear2": "assets/gear2.png", "gold": "assets/gold.png", "gull": "assets/gull.png", "heart": "assets/heart.png", "ivory": "assets/ivory.png", "jelly": "assets/jelly.png", "mint": "assets/mint.png", "pause": "assets/pause.png", "scroll": "assets/scroll.png", "sea_wide": "assets/sea_wide.jpg", "sky_wide": "assets/sky_wide.jpg", "star": "assets/star.png", "title": "assets/title.png"}, glyphs={"chars": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~·×—…←↑→↓▲▼◆◇○●★☆♪、。《》「」【】一三上下与丑中久习了交付休传住体余作佳保倍入关内再冲减出分刺前力功动励区升半单厘双发可右后向启咬回图在坞坠域声备大失奇奖存完宝宫容寻将小尽尾岸左差已币帆师带并度开归往心快息情戏成或战才扣拖持指按挑损控收改整断新方无明星晴暮最有未本松标格档正段母水永沉沙河法洋浅浮海深渔游湾满潮灯点率王玩现珊珍珠甜用畅留益知破礁移稀稍稳空突竿第笼箱米级线继续绿美耗自航舱船色花获蚌装见触订试详说读豚败走返还进连逃速道避重金鉴针钓钩铅银锦键长闭阶集霞青靠面音颗题饵香鱼鲤鲭龙龟！％（），／：；？", "widths": {" ": 0.227, "!": 0.37, "\"": 0.574, "#": 0.59, "$": 0.59, "%": 0.963, "&": 0.74, "'": 0.325, "(": 0.378, ")": 0.378, "*": 0.507, "+": 0.59, ",": 0.325, "-": 0.37, ".": 0.325, "/": 0.387, "0": 0.59, "1": 0.59, "2": 0.59, "3": 0.59, "4": 0.59, "5": 0.59, "6": 0.59, "7": 0.59, "8": 0.59, "9": 0.59, ":": 0.325, ";": 0.325, "<": 0.59, "=": 0.59, ">": 0.59, "?": 0.514, "@": 1.007, "A": 0.641, "B": 0.681, "C": 0.656, "D": 0.714, "E": 0.615, "F": 0.585, "G": 0.717, "H": 0.757, "I": 0.33, "J": 0.568, "K": 0.686, "L": 0.578, "M": 0.853, "N": 0.749, "O": 0.77, "P": 0.667, "Q": 0.77, "R": 0.682, "S": 0.624, "T": 0.625, "U": 0.748, "V": 0.619, "W": 0.915, "X": 0.627, "Y": 0.58, "Z": 0.613, "[": 0.378, "\\": 0.387, "]": 0.378, "^": 0.59, "_": 0.567, "`": 0.626, "a": 0.591, "b": 0.644, "c": 0.527, "d": 0.644, "e": 0.581, "f": 0.372, "g": 0.597, "h": 0.64, "i": 0.304, "j": 0.306, "k": 0.604, "l": 0.315, "m": 0.964, "n": 0.641, "o": 0.626, "p": 0.644, "q": 0.644, "r": 0.436, "s": 0.495, "t": 0.421, "u": 0.637, "v": 0.576, "w": 0.863, "x": 0.562, "y": 0.574, "z": 0.511, "{": 0.378, "|": 0.296, "}": 0.378, "~": 0.59, "·": 1.0, "×": 1.0, "—": 0.908, "…": 1.0, "←": 1.0, "↑": 1.0, "→": 1.0, "↓": 1.0, "▲": 1.0, "▼": 1.0, "◆": 1.0, "◇": 1.0, "○": 1.0, "●": 1.0, "★": 1.0, "☆": 1.0, "♪": 1.0, "、": 1.0, "。": 1.0, "《": 1.0, "》": 1.0, "「": 1.0, "」": 1.0, "【": 1.0, "】": 1.0, "一": 1.0, "三": 1.0, "上": 1.0, "下": 1.0, "与": 1.0, "丑": 1.0, "中": 1.0, "久": 1.0, "习": 1.0, "了": 1.0, "交": 1.0, "付": 1.0, "休": 1.0, "传": 1.0, "住": 1.0, "体": 1.0, "余": 1.0, "作": 1.0, "佳": 1.0, "保": 1.0, "倍": 1.0, "入": 1.0, "关": 1.0, "内": 1.0, "再": 1.0, "冲": 1.0, "减": 1.0, "出": 1.0, "分": 1.0, "刺": 1.0, "前": 1.0, "力": 1.0, "功": 1.0, "动": 1.0, "励": 1.0, "区": 1.0, "升": 1.0, "半": 1.0, "单": 1.0, "厘": 1.0, "双": 1.0, "发": 1.0, "可": 1.0, "右": 1.0, "后": 1.0, "向": 1.0, "启": 1.0, "咬": 1.0, "回": 1.0, "图": 1.0, "在": 1.0, "坞": 1.0, "坠": 1.0, "域": 1.0, "声": 1.0, "备": 1.0, "大": 1.0, "失": 1.0, "奇": 1.0, "奖": 1.0, "存": 1.0, "完": 1.0, "宝": 1.0, "宫": 1.0, "容": 1.0, "寻": 1.0, "将": 1.0, "小": 1.0, "尽": 1.0, "尾": 1.0, "岸": 1.0, "左": 1.0, "差": 1.0, "已": 1.0, "币": 1.0, "帆": 1.0, "师": 1.0, "带": 1.0, "并": 1.0, "度": 1.0, "开": 1.0, "归": 1.0, "往": 1.0, "心": 1.0, "快": 1.0, "息": 1.0, "情": 1.0, "戏": 1.0, "成": 1.0, "或": 1.0, "战": 1.0, "才": 1.0, "扣": 1.0, "拖": 1.0, "持": 1.0, "指": 1.0, "按": 1.0, "挑": 1.0, "损": 1.0, "控": 1.0, "收": 1.0, "改": 1.0, "整": 1.0, "断": 1.0, "新": 1.0, "方": 1.0, "无": 1.0, "明": 1.0, "星": 1.0, "晴": 1.0, "暮": 1.0, "最": 1.0, "有": 1.0, "未": 1.0, "本": 1.0, "松": 1.0, "标": 1.0, "格": 1.0, "档": 1.0, "正": 1.0, "段": 1.0, "母": 1.0, "水": 1.0, "永": 1.0, "沉": 1.0, "沙": 1.0, "河": 1.0, "法": 1.0, "洋": 1.0, "浅": 1.0, "浮": 1.0, "海": 1.0, "深": 1.0, "渔": 1.0, "游": 1.0, "湾": 1.0, "满": 1.0, "潮": 1.0, "灯": 1.0, "点": 1.0, "率": 1.0, "王": 1.0, "玩": 1.0, "现": 1.0, "珊": 1.0, "珍": 1.0, "珠": 1.0, "甜": 1.0, "用": 1.0, "畅": 1.0, "留": 1.0, "益": 1.0, "知": 1.0, "破": 1.0, "礁": 1.0, "移": 1.0, "稀": 1.0, "稍": 1.0, "稳": 1.0, "空": 1.0, "突": 1.0, "竿": 1.0, "第": 1.0, "笼": 1.0, "箱": 1.0, "米": 1.0, "级": 1.0, "线": 1.0, "继": 1.0, "续": 1.0, "绿": 1.0, "美": 1.0, "耗": 1.0, "自": 1.0, "航": 1.0, "舱": 1.0, "船": 1.0, "色": 1.0, "花": 1.0, "获": 1.0, "蚌": 1.0, "装": 1.0, "见": 1.0, "触": 1.0, "订": 1.0, "试": 1.0, "详": 1.0, "说": 1.0, "读": 1.0, "豚": 1.0, "败": 1.0, "走": 1.0, "返": 1.0, "还": 1.0, "进": 1.0, "连": 1.0, "逃": 1.0, "速": 1.0, "道": 1.0, "避": 1.0, "重": 1.0, "金": 1.0, "鉴": 1.0, "针": 1.0, "钓": 1.0, "钩": 1.0, "铅": 1.0, "银": 1.0, "锦": 1.0, "键": 1.0, "长": 1.0, "闭": 1.0, "阶": 1.0, "集": 1.0, "霞": 1.0, "青": 1.0, "靠": 1.0, "面": 1.0, "音": 1.0, "颗": 1.0, "题": 1.0, "饵": 1.0, "香": 1.0, "鱼": 1.0, "鲤": 1.0, "鲭": 1.0, "龙": 1.0, "龟": 1.0, "！": 1.0, "％": 1.0, "（": 1.0, "）": 1.0, "，": 1.0, "／": 1.0, "：": 1.0, "；": 1.0, "？": 1.0}};
+const controls=[];
+let ready=false, visible=true, feed=!!(mobile && host && host.enterDetail);
+let viewWidth=0,viewHeight=0,scale=1,originX=0,originY=0,width=0,height=0,world=null;
+let safe=null,frame=null,last=0,press=null,hover='',feedModule=null,sceneTask=null,sceneSerial=0,changeScene=null;
+let started=false,dirty=false,saving=false,loaded=false,reading=false,nextWrite=0;
+// Play bundled 44.1kHz MP3 SFX & BGM without runtime audio synthesis.
+function createSounds(host, cues, bgmClip) {
+  const voices = new Map(), active = [], failed = new Set();
+  let muted = false, bgm = null, bgmWanted = false;
+  function report(clip, error) {
+    if (failed.has(clip)) return;
+    if (error && (error.name === 'NotAllowedError' || error.name === 'AbortError')) return;
+    failed.add(clip);
+    console.warn('音效播放失败', clip, error);
+  }
+  function createAudio(clip, loop) {
+    const native = !!(host && typeof host.createInnerAudioContext === 'function');
+    if (!native && typeof Audio !== 'function') return null;
+    const audio = native ? host.createInnerAudioContext() : new Audio();
+    if (native) {
+      audio.loop = !!loop;
+      if (typeof audio.onError === 'function') audio.onError(function(error) { report(clip, error); });
+    } else {
+      audio.preload = 'auto';
+      audio.loop = !!loop;
+      audio.addEventListener('error', function() { report(clip, audio.error); });
+    }
+    audio.src = 'assets/audio/' + clip + '.mp3';
+    return {audio, native, clip};
+  }
+  function stopVoice(voice) {
+    try {
+      if (voice.native) voice.audio.stop();
+      else voice.audio.pause();
+    } catch (error) { report(voice.clip, error); }
+  }
+  function startBgm() {
+    bgmWanted = true;
+    if (!bgmClip || muted) return;
+    try {
+      if (!bgm) bgm = createAudio(bgmClip, true);
+      if (!bgm) return;
+      bgm.audio.volume = 0.28;
+      const res = bgm.audio.play();
+      if (res && typeof res.catch === 'function') res.catch(e => report(bgmClip, e));
+    } catch (error) { report(bgmClip, error); }
+  }
+  function pauseBgm() {
+    if (!bgm) return;
+    try { bgm.audio.pause(); } catch (error) { report(bgm.clip, error); }
+  }
+  function stop() {
+    while (active.length) stopVoice(active.pop());
+    pauseBgm();
+  }
+  function setMuted(next) {
+    muted = !!next;
+    if (muted) stop();
+    else if (bgmWanted) startBgm();
+  }
+  function isMuted() { return muted; }
+  function play(event, volume = 1, playbackRate = 1) {
+    if (muted) return;
+    const clip = cues[event];
+    if (!clip) return;
+    try {
+      let voice = voices.get(clip);
+      if (!voice) {
+        voice = createAudio(clip, false);
+        if (!voice) return;
+        voices.set(clip, voice);
+      }
+      const idx = active.indexOf(voice);
+      if (idx !== -1) stopVoice(active.splice(idx, 1)[0]);
+      if (active.length === 4) stopVoice(active.shift());
+      const {audio} = voice;
+      audio.volume = Math.min(1, Math.max(0, volume * 0.68));
+      audio.playbackRate = Math.min(2, Math.max(0.5, playbackRate));
+      if (typeof audio.seek === 'function') audio.seek(0);
+      active.push(voice);
+      const result = audio.play();
+      if (result && typeof result.catch === 'function') {
+        result.catch(error => report(clip, error));
+      }
+    } catch (error) { report(clip, error); }
+  }
+  if (host && typeof host.onAudioInterruptionBegin === 'function') host.onAudioInterruptionBegin(stop);
+  if (host && typeof host.onAudioInterruptionEnd === 'function') host.onAudioInterruptionEnd(function() { if (!muted && bgmWanted) startBgm(); });
+  return {play, stop, startBgm, pauseBgm, setMuted, isMuted};
+}
+
+const sounds = createSounds(host, {"start": "harbor_start", "cast": "cast_splash", "bite": "hook_bite", "reel": "reel_tick", "catch": "catch_normal", "rare": "catch_rare", "hazard": "hazard_zap", "upgrade": "upgrade_bell", "victory": "harbor_victory"}, "harbor_bgm");
+
+const playSound=(...args)=>sounds.play(...args);
+let sim=createGame(playSound,markSave), game=sim.state;
+
+function markSave() {dirty=true;flush();}
+async function flush() {
+  if (!dirty || !loaded || saving || Date.now()<nextWrite || !host || !host.saveArchive) return;
+  dirty=false; saving=true; nextWrite=Date.now()+3100;
+  try {
+    const result=await dy.saveArchive(JSON.stringify(game.meta));
+    if (!result || !result.ok) {dirty=true; console.warn('保存失败',result && result.code);}
+  } catch (error) {dirty=true;console.warn('保存失败',error);}
+  finally {saving=false;}
+}
+async function restore() {
+  if (loaded || reading || !host || !host.loadArchive) return;
+  reading=true;
+  try {
+    const result=await dy.loadArchive();
+    if (!result || !result.ok) return;
+    if (result.exist) {
+      const data=JSON.parse(result.archive);
+      if (data.version!==2 && Number.isSafeInteger(data.best)) game.meta.best=Math.max(data.best,game.meta.best);
+      else {
+        const valid=num=>Number.isSafeInteger(num) && num>=0;
+        if (data.version!==2 || !Object.entries(game.meta).every(([key,val])=>Array.isArray(val) ?
+          Array.isArray(data[key]) && data[key].length===val.length && data[key].every(num=>valid(num) && (!['gear','stars'].includes(key) || num<=3)) : valid(data[key]))) return;
+        if (!started) {sim=createGame(playSound,markSave,data);game=sim.state;}
+        else for (const [key,val] of Object.entries(game.meta)) {
+          if (Array.isArray(val)) game.meta[key]=val.map((num,index)=>key==='counts' ? num+data[key][index] : Math.max(num,data[key][index]));
+          else game.meta[key]=key==='coins' ? val+data[key] : Math.max(val,data[key]);
+        }
+      }
+    }
+    loaded=true;flush();
+  } catch (error) {console.warn('读档失败',error);}
+  finally {reading=false;}
+}
+function sprite(name,center,base,span,high,flip=false,opacity=1) {
+  const image=images[name];
+  if (!image) return;
+  high=high || span*image.height/image.width;
+  ctx.save();ctx.globalAlpha*=opacity;
+  ctx.translate(center,base);if (flip) ctx.scale(-1,1);
+  ctx.drawImage(image,-span/2,-high/2,span,high);ctx.restore();
+}
+function backdrop(name) {
+  const image=images[name];
+  const zoom=Math.max(world.width/image.width,world.height/image.height);
+  sprite(name,world.left+world.width/2,world.top+world.height/2,image.width*zoom,image.height*zoom);
+}
+function text(value,center,base,size=18,color='ivory',maxWidth=width) {
+  const string=String(value);
+  let units=0;
+  for (const char of string) units+=glyphs.widths[char] || 1;
+  size=Math.min(size,maxWidth/units);
+  let left=center-units*size/2;
+  const span=size*54/40;
+  for (const char of string) {
+    const index=glyphs.chars.indexOf(char),advance=(glyphs.widths[char] || 1)*size;
+    if (char!==' ' && index>=0) ctx.drawImage(images[color],index%24*54,Math.floor(index/24)*54,54,54,left+advance/2-span/2,base-span/2,span,span);
+    left+=advance;
+  }
+}
+function line(points,color,weight=2) {
+  ctx.beginPath();ctx.moveTo(...points[0]);
+  for (const point of points.slice(1)) ctx.lineTo(...point);
+  ctx.lineWidth=weight;ctx.lineJoin='round';ctx.lineCap='round';ctx.strokeStyle=color;ctx.stroke();
+}
+function circle(center,base,radius,color) {
+  ctx.fillStyle=color;ctx.beginPath();ctx.arc(center,base,radius,0,Math.PI*2);ctx.fill();
+}
+function glow(center,base,radius,ink) {
+  const fill=ctx.createRadialGradient(center,base,0,center,base,radius);
+  fill.addColorStop(0,ink);fill.addColorStop(1,'rgba(255,220,119,0)');circle(center,base,radius,fill);
+}
+function box(left,top,span,high,radius,fill,rim,weight=1.5) {
+  radius=Math.max(0,Math.min(radius,high/2,span/2));
+  const right=left+span,bottom=top+high;
+  ctx.beginPath();ctx.moveTo(left+radius,top);ctx.arcTo(right,top,right,bottom,radius);
+  ctx.arcTo(right,bottom,left,bottom,radius);ctx.arcTo(left,bottom,left,top,radius);ctx.arcTo(left,top,right,top,radius);
+  ctx.closePath();
+  if (fill) {ctx.fillStyle=fill;ctx.fill();}
+  if (rim) {ctx.strokeStyle=rim;ctx.lineWidth=weight;ctx.stroke();}
+}
+function gradient(top,high,...colors) {
+  const fill=ctx.createLinearGradient(0,top,0,top+high);
+  colors.forEach((ink,index)=>fill.addColorStop(index/(colors.length-1),ink));return fill;
+}
+function plaque(center,base,span,high,style='navy',radius=16) {
+  const left=center-span/2,top=base-high/2;
+  const colors={navy:['#264d62','#102d46','#102039'],jade:['#43b4a0','#1d817c','#15505a'],
+    gold:['#ffc65d','#ed8831','#ab4724'],plum:['#825980','#533858','#2c2444'],glass:['#153c53ea','#0b243ae8','#191d34eb']}[style];
+  box(left-2,top-2,span+4,high+7,radius+2,'#10162cc9');
+  box(left,top,span,high,radius,gradient(top,high,...colors),'#f5d697',2);
+  box(left+3,top+3,span-6,high-6,radius-3,null,'#ffffff44',1);
+}
+function meter(center,base,span,high,portion,color='#ffc35a') {
+  box(center-span/2,base-high/2,span,high,high/2,'#081d32','#fff0b088',1);
+  if (portion>0) box(center-span/2+1,base-high/2+1,(span-2)*Math.min(1,portion),high-2,high/2,color);
+}
+function hit(id,center,base,span,high,primary=false) {controls.push({id,center,base,span,high,primary});}
+function button(id,center,base,span,high,label,primary=false,icon='') {
+  hit(id,center,base,span,high,primary);
+  const active=press && press.id===id;
+  if (active) base+=2;
+  plaque(center,base,span,high,primary ? 'gold' : hover===id ? 'jade' : 'navy',Math.min(19,high*.42));
+  const space=icon ? high*.8 : 0;
+  if (icon) sprite(icon,center-span/2+space*.67,base,space*.9);
+  text(label,center+space*.44,base-1,Math.min(high*.47,mobile ? 20 : 25),'ivory',span-space-16);
+}
+function iconButton(id,center,base,span,icon=id) {
+  hit(id,center,base,Math.max(42,span),Math.max(42,span));
+  sprite(icon,center,base+(press && press.id===id ? 2 : 0),span*(hover===id ? 1.08 : 1));
+}
+function modal(title,high=450) {
+  controls.length=0;
+  box(world.left,world.top,world.width,world.height,0,'#05152c99');
+  const center=width/2,base=height/2,span=mobile ? 362 : 540;
+  plaque(center,base,span,high,'navy',28);
+  const top=base-high/2;
+  plaque(center,top+9,span*.68,57,'plum',22);
+  text(title,center,top+7,mobile ? 24 : 29,'gold',span*.61);
+  return {center,base,span,top};
+}
+function draw() {
+  controls.length=0;
+  ctx.setTransform(canvas.width/viewWidth*scale,0,0,canvas.height/viewHeight*scale,canvas.width/viewWidth*originX,canvas.height/viewHeight*originY);
+  renderGame();
+  if (feed) {
+    controls.length=0;
+    button('detail',width/2,height-30,205,50,'进入详情畅玩',true);
+  } else if (game.panel==='pause') {
+    const {center,top}=modal('稍作休息',422);
+    button('close',center,top+89,240,50,'继续游戏',true);
+    button('guide',center,top+155,240,47,'玩法说明');
+    button('audio',center,top+220,240,47,sounds.isMuted() ? '开启声音' : '关闭声音');
+    button('retry',center,top+285,240,47,'重新挑战');
+    button('title',center,top+350,240,47,'返回标题');
+  } else if (game.panel==='guide') {
+    const {center,top,span}=modal('玩法说明',450);
+    instructions.forEach((label,index)=>text(label,center,top+80+index*46,mobile ? 16 : 21,index%2 ? 'mint' : 'ivory',span-30));
+    button('close',center,top+395,205,48,'知道了',true);
+  } else if (game.panel) renderPanel();
+  else if (game.mode!=='play') renderResult();
+}
+function resize(event) {
+  viewWidth=event && event.windowWidth || window.innerWidth || canvas.width;
+  viewHeight=event && event.windowHeight || window.innerHeight || canvas.height;
+  const ratio=Math.min(2,window.devicePixelRatio || 1);
+  canvas.width=Math.round(viewWidth*ratio);canvas.height=Math.round(viewHeight*ratio);
+  const area=safe && (safe.safeArea || safe);
+  let top=area && area.top || 0,bottom=area && area.bottom || viewHeight;
+  let left=area && area.left || 0,right=area && area.right || viewWidth;
+  if (host && !area) {
+    top=viewHeight*(mobile ? .13 : .09);
+    bottom=viewHeight*(mobile ? feed ? .75 : .93 : .99);
+    left=viewWidth*(mobile ? feed ? .16 : .045 : .015);right=viewWidth-left;
+  }
+  for (const rect of safe && safe.avoidAreas || []) {
+    const start=rect.top ?? rect.y, end=rect.bottom ?? start+rect.height;
+    if (end<viewHeight*.26) top=Math.max(top,end);
+    else if (start>viewHeight*.74) bottom=Math.min(bottom,start);
+    else if (mobile) {
+      const edge=rect.left ?? rect.x;
+      if (edge>viewWidth*.72) right=Math.min(right,edge);
+      else if (edge<viewWidth*.18) left=Math.max(left,rect.right ?? edge+rect.width);
+    }
+  }
+  scale=Math.max(.1,Math.min((right-left)/(mobile ? 390 : 1160),(bottom-top)/(mobile ? 636 : 650)));
+  width=mobile ? 390 : Math.max(1160,Math.min(1420,(right-left)/scale));
+  height=mobile ? Math.max(636,Math.min(905,(bottom-top)/scale)) : 650;
+  originX=(right+left-width*scale)/2;originY=(top+bottom-height*scale)/2;
+  world={left:-originX/scale,top:-originY/scale,width:viewWidth/scale,height:viewHeight/scale};
+  if (ready) draw();
+}
+function point(event) {
+  const bounds=canvas.getBoundingClientRect();
+  const horizontal=(event.clientX-bounds.left-originX)/scale,vertical=(event.clientY-bounds.top-originY)/scale;
+  const target=controls.find(item=>Math.abs(horizontal-item.center)<=item.span/2 && Math.abs(vertical-item.base)<=item.high/2);
+  return {horizontal,vertical,id:target ? target.id : '',pointer:event.pointerId};
+}
+function interact() {
+  if (!started) {started=true;sounds.startBgm();}
+}
+function action(id) {
+  if (id==='audio') sounds.setMuted(!sounds.isMuted());
+  else if (id==='close') game.panel='';
+  else if (['pause','book','guide','title'].includes(id)) game.panel=id;
+  else handleAction(id);
+  draw();
+}
+function clearInput() {press=null;hover='';endInput();}
+function down(event) {
+  if (press || !visible || !ready) return;
+  interact();press=point(event);
+  if (feed) return;
+  if (!press.id && game.mode==='play' && !game.panel) beginInput(press);
+}
+function move(event) {
+  if (feed || !ready) return;
+  const current=point(event);hover=current.id;
+  if (press && current.pointer===press.pointer && !press.id && !game.panel && game.mode==='play') dragInput(press,current);
+}
+function up(event) {
+  if (!press || event.pointerId!==press.pointer) return;
+  const origin=press,current=point(event);press=null;
+  if (event.type==='pointercancel') {endInput();return;}
+  if (feed) {
+    current.distance=Math.hypot(current.horizontal-origin.horizontal,current.vertical-origin.vertical);
+    if (feedModule) Promise.resolve(feedModule.tap(host,current,feedTutorial)).catch(()=>{});
+  } else if (origin.id && origin.id===current.id) action(origin.id);
+  else if (!origin.id) endInput(origin,current);
+}
+function schedule() {
+  if (visible && ready && frame===null) frame=requestAnimationFrame(tick);
+}
+function tick(now) {
+  frame=null;
+  let remaining=last ? Math.min(.12,(now-last)/1000) : 0;last=now;
+  while (remaining>0) {const delta=Math.min(1/60,remaining);sim.step(delta);remaining-=delta;}
+  draw();if (dirty) flush();schedule();
+}
+function lifecycle(event) {
+  visible=event.visible!==false && event.type!=='hide';
+  if (visible && changeScene && 'scene' in event) sceneTask=changeScene(event.scene);
+  last=0;
+  if (visible) {restore();schedule();if (started) sounds.startBgm();}
+  else {
+    if (frame!==null) cancelAnimationFrame(frame);
+    frame=null;clearInput();sounds.stop();flush();
+  }
+}
+async function init() {
+  resize();
+  
+  if (host && host.watchSafeArea) dy.watchSafeArea(snapshot=>{safe=snapshot;resize();});
+  if (host && host.onLifecycleChange) dy.onLifecycleChange(lifecycle);
+  if (host && host.onWindowResize) host.onWindowResize(resize);
+  else window.addEventListener('resize',resize);
+  restore();
+  await Promise.all(Object.entries(files).map(([name,path])=>new Promise((resolve,reject)=>{
+    const image=new Image();image.onload=()=>{images[name]=image;resolve();};image.onerror=()=>reject(new Error(path));image.src=path;
+  })));
+  if (sceneTask) await sceneTask;
+  canvas.addEventListener('pointerdown',down);canvas.addEventListener('pointermove',move);
+  canvas.addEventListener('pointerup',up);canvas.addEventListener('pointercancel',up);window.addEventListener('pointerup',up);
+  window.addEventListener('blur',clearInput);
+  document.addEventListener('visibilitychange',()=>lifecycle({visible:!document.hidden}));
+  window.addEventListener('keydown',event=>{
+  if (!ready || !visible || event.altKey || event.ctrlKey || event.metaKey) return;
+  const key=event.key.toLowerCase();
+  if ([' ','enter','arrowup','arrowdown','arrowleft','arrowright'].includes(key)) event.preventDefault();
+  if (event.repeat && !key.startsWith('arrow')) return;
+  interact();
+  if (key==='escape' || key==='p') action(game.panel ? 'close' : 'pause');
+  else if (game.panel || game.mode!=='play') {
+    if (key==='enter' || key===' ') {
+      const primary=controls.find(item=>item.primary);
+      if (primary) action(primary.id);
+    }
+  } else keyInput(key,true);
+});
+window.addEventListener('keyup',event=>keyInput(event.key.toLowerCase(),false));
+
+  ready=true;resize();schedule();
+}
+async function boot() {
+  if (host && typeof dy.deferFeedReady==='function') {
+    const reportReady=dy.deferFeedReady();
+    await init();
+    reportReady();
+  } else await init();
+}
+boot();
+
+</script></body></html>

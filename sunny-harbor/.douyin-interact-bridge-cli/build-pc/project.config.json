@@ -1,0 +1,11 @@
+{
+  "appid": "testappId",
+  "projectname": "晴海渔歌",
+  "compileType": "game",
+  "setting": {
+    "urlCheck": false,
+    "es6": false,
+    "minified": false,
+    "postcss": false
+  }
+}
